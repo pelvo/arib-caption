@@ -35,7 +35,7 @@
 //! draw a bitmap: one `\p1` rectangle per run of set pixels, scaled into the
 //! cell. So a caption using them is *right* here without any of the machinery
 //! a text renderer would need — no replacement table, no font that has the
-//! character — where WebVTT can only show 〓.
+//! character — where `WebVTT` can only show 〓.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -62,7 +62,7 @@ pub const DEFAULT_FONT: &str = "Rounded Mplus 1c";
 
 /// How much taller than an em [`DEFAULT_FONT`]'s own line box is.
 ///
-/// `Fontsize` in ASS is not the em. libass, following VSFilter, scales the face
+/// `Fontsize` in ASS is not the em. libass, following `VSFilter`, scales the face
 /// so that the font's `usWinAscent + usWinDescent` comes out at the size asked
 /// for — so a 36-unit em has to be *asked for* as 36 × this ratio, and a script
 /// that asks for 36 puts a 26-unit glyph in the 36-unit cell it drew a
@@ -89,8 +89,10 @@ const DEFAULT_PLANE: (i32, i32) = (960, 540);
 /// DRCS code without defining it.
 const GETA: &str = "〓";
 
+/// Configuration for ASS script generation.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Font family name written into the `Default` style.
     pub font: String,
     /// The font's line box over its em — see [`DEFAULT_FONT_SIZE_RATIO`]. Every
     /// `\fs` is multiplied by it, because that is what a player divides by.
@@ -112,6 +114,7 @@ impl Default for Options {
 /// Times are whatever the caller put in [`Timed`] — for a sidecar they must
 /// already be relative to the start of the recording, not broadcast PTS. See
 /// [`crate::render::timeline::rebase`].
+#[must_use]
 pub fn to_file(captions: &[Timed<Caption>], options: &Options) -> String {
     let plane = plane_of(captions);
     let mut out = header(plane, options);
@@ -129,6 +132,7 @@ pub fn to_file(captions: &[Timed<Caption>], options: &Options) -> String {
 }
 
 /// The script header, declaring the caption plane as the coordinate system.
+#[must_use]
 pub fn header(plane: (i32, i32), options: &Options) -> String {
     let mut out = String::new();
     out.push_str("[Script Info]\n");
@@ -136,12 +140,8 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
     out.push_str("ScriptType: v4.00+\n");
     let _ = writeln!(out, "PlayResX: {}", plane.0);
     let _ = writeln!(out, "PlayResY: {}", plane.1);
-    // 2: no wrapping of any kind. Every line here is positioned on the grid the
-    // broadcast sent; a player breaking one would put it somewhere else.
     out.push_str("WrapStyle: 2\n");
     out.push_str("ScaledBorderAndShadow: yes\n");
-    // The colours below are the B24 CLUT's own RGB. Naming a matrix would have
-    // libass convert them as if they were TV-range luma.
     out.push_str("YCbCr Matrix: None\n\n");
 
     out.push_str("[V4+ Styles]\n");
@@ -150,17 +150,12 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
          BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
          BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
-    // Everything that matters is overridden per line; this only has to be a
-    // style that adds nothing of its own — no outline, no shadow, no margins.
-    // Its size is the profile's standard body asked for the way ASS wants it
-    // (see DEFAULT_FONT_SIZE_RATIO), so a player that somehow drew a line
-    // without the overrides would still draw it at a cell's height.
     let _ = writeln!(
         out,
         "Style: Default,{},{},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
          0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n",
         options.font,
-        num(36.0 * options.font_size_ratio)
+        num(36.0 * f64::from(options.font_size_ratio))
     );
 
     out.push_str("[Events]\n");
@@ -182,9 +177,6 @@ fn write_caption(
     let scale = Scale::to(plane, caption);
     let (start, end) = (timestamp(start_ms), timestamp(end_ms));
     for region in &caption.regions {
-        // Background first, on the lower layer: ARIB fills the whole cell
-        // behind the text, which is what makes a caption readable over the
-        // picture, and an outline is not the same shape.
         write_backgrounds(out, region, &start, &end, scale);
         write_text(
             out,
@@ -213,8 +205,12 @@ fn write_backgrounds(
         }
         let x = scale.x(first.x);
         let y = scale.y(first.y);
-        let w = scale.x(run.iter().map(|c| c.section_width()).sum());
-        let h = scale.y(run.iter().map(|c| c.section_height()).max().unwrap_or(0));
+        let w = scale.x(run.iter().map(CaptionChar::section_width).sum());
+        let h = scale.y(run
+            .iter()
+            .map(CaptionChar::section_height)
+            .max()
+            .unwrap_or(0));
         let _ = writeln!(
             out,
             "Dialogue: 0,{start},{end},Default,,0,0,0,,{{\\an7\\pos({x},{y})\\p1\\bord0\\shad0\
@@ -250,8 +246,6 @@ fn write_text(
             write_glyph(out, first, glyph, start, end, scale);
             continue;
         }
-        // The first character's appearance belongs in the same override block
-        // as the position; only a later change needs one of its own.
         let mut head = String::new();
         let mut body = String::new();
         let mut prev: Option<&CaptionChar> = None;
@@ -269,8 +263,7 @@ fn write_text(
             out,
             "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an4\\pos({},{}){}{head}}}{body}",
             scale.x(first.x),
-            // The middle of the cell, not its top: see the module docs.
-            scale.yf(first.y as f32 + first.section_height() as f32 / 2.0),
+            scale.yf(f64::from(first.y) + f64::from(first.section_height()) / 2.0),
             Metrics::of(first, scale, ratio),
         );
     }
@@ -307,27 +300,19 @@ fn write_glyph(
     end: &str,
     scale: Scale,
 ) {
-    let cell_w = ch.char_width as f32 * ch.char_horizontal_scale * scale.sx;
-    let cell_h = ch.char_height as f32 * ch.char_vertical_scale * scale.sy;
-    let fscx = num(100.0 * cell_w / glyph.width as f32);
-    let fscy = num(100.0 * cell_h / glyph.height as f32);
+    let cell_w = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
+    let cell_h = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
+    let scale_x = num(100.0 * cell_w / f64::from(glyph.width));
+    let scale_y = num(100.0 * cell_h / f64::from(glyph.height));
     let x = scale.x(ch.x);
-    // The same seat a text cell gets: the character box centred in the section,
-    // with the line spacing half above and half below. Drawing it at the top of
-    // the section instead — which is where the coordinate is — leaves a DRCS
-    // character riding above the words either side of it, by half the spacing.
-    let y = scale.yf(ch.y as f32 + (ch.section_height() as f32 - cell_h / scale.sy) / 2.0);
+    let y = scale.yf(f64::from(ch.y) + (f64::from(ch.section_height()) - cell_h / scale.sy) / 2.0);
 
-    // A two-level glyph is a stencil and this runs once. A deeper one uses its
-    // extra levels as coverage, which becomes one drawing per level at a
-    // proportion of the text colour's alpha — ASS fills a path with one colour,
-    // so partial coverage has to be partial transparency.
-    // The standard allows a depth this loop could not index — `level` is a
-    // byte — so it is clamped rather than cast, where a cast would wrap to an
-    // empty range and draw nothing at all.
     let levels = glyph.depth.clamp(2, 256);
     for level in 1..levels {
-        let rects = ink(glyph, level as u8);
+        let Ok(level_u8) = u8::try_from(level) else {
+            break;
+        };
+        let rects = ink(glyph, level_u8);
         if rects.is_empty() {
             continue;
         }
@@ -336,13 +321,14 @@ fn write_glyph(
             let (x2, y2) = (rx + rw, ry + rh);
             let _ = write!(path, "m {rx} {ry} l {x2} {ry} l {x2} {y2} l {rx} {y2} ");
         }
-        let opacity = ch.text_color.a as u32 * level / (levels - 1);
+        let opacity = u32::from(ch.text_color.a) * level / (levels - 1);
+        let alpha_byte = 255 - u8::try_from(opacity.min(255)).unwrap_or(255);
         let _ = writeln!(
             out,
             "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an7\\pos({x},{y})\\p1\\bord0\\shad0\
-             \\fscx{fscx}\\fscy{fscy}\\1c{}\\1a&H{:02X}&}}{}{{\\p0}}",
+             \\fscx{scale_x}\\fscy{scale_y}\\1c{}\\1a&H{:02X}&}}{}{{\\p0}}",
             colour(ch.text_color),
-            255 - opacity.min(255) as u8,
+            alpha_byte,
             path.trim_end(),
         );
     }
@@ -355,7 +341,6 @@ fn write_glyph(
 /// row duplicated, and a rectangle per row would double the path for nothing.
 fn ink(glyph: &Drcs, level: u8) -> Vec<(u32, u32, u32, u32)> {
     let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
-    // (x, width, first row) for the rectangles still growing downwards.
     let mut open: Vec<(u32, u32, u32)> = Vec::new();
 
     for y in 0..glyph.height {
@@ -392,7 +377,6 @@ fn ink(glyph: &Drcs, level: u8) -> Vec<(u32, u32, u32, u32)> {
         done.push((ox, top, ow, glyph.height - top));
     }
 
-    // Reading order, so the same glyph always produces the same path.
     done.sort_unstable_by_key(|&(x, y, _, _)| (y, x));
     done
 }
@@ -410,9 +394,6 @@ fn appearance(ch: &CaptionChar, prev: Option<&CaptionChar>) -> String {
             alpha(ch.text_color)
         );
     }
-    // Stroke is ARIB's outlined text. Where it is off, the cell's background is
-    // what makes the text readable, so the border goes back to nothing rather
-    // than to whatever the style carries.
     let stroked = ch.style.stroke && !ch.stroke_color.is_transparent();
     let was_stroked = prev.is_some_and(|p| p.style.stroke && !p.stroke_color.is_transparent());
     let stroke_changed = stroked && prev.map(|p| p.stroke_color) != Some(ch.stroke_color);
@@ -428,10 +409,7 @@ fn appearance(ch: &CaptionChar, prev: Option<&CaptionChar>) -> String {
     } else if was_stroked {
         tags.push_str("\\bord0");
     }
-    // The style the script declares is the plain one, so the first character
-    // only has to say what is *not* plain — writing \b0\i0\u0 on every line
-    // would be three quarters of the file saying nothing.
-    let was = prev.map(|p| p.style).unwrap_or_default();
+    let was = prev.map_or_default(|p| p.style);
     if was.bold != ch.style.bold {
         let _ = write!(tags, "\\b{}", u8::from(ch.style.bold));
     }
@@ -459,29 +437,29 @@ fn appearance(ch: &CaptionChar, prev: Option<&CaptionChar>) -> String {
 /// back out by [`Options::font_size_ratio`] at the last moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Metrics {
-    em: f32,
-    ratio: f32,
-    fscx: f32,
-    fsp: f32,
+    em: f64,
+    ratio: f64,
+    fscx: f64,
+    fsp: f64,
 }
 
 impl Metrics {
     fn of(ch: &CaptionChar, scale: Scale, ratio: f32) -> Metrics {
-        let em = ch.char_height as f32 * ch.char_vertical_scale * scale.sy;
-        let glyph_width = ch.char_width as f32 * ch.char_horizontal_scale * scale.sx;
+        let em = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
+        let glyph_width = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
         let fscx = if em > 0.0 {
             100.0 * glyph_width / em
         } else {
             100.0
         };
         let fsp = if ch.char_width > 0 {
-            ch.char_horizontal_spacing as f32 * em / ch.char_width as f32
+            f64::from(ch.char_horizontal_spacing) * em / f64::from(ch.char_width)
         } else {
             0.0
         };
         Metrics {
             em,
-            ratio,
+            ratio: f64::from(ratio),
             fscx,
             fsp,
         }
@@ -489,9 +467,9 @@ impl Metrics {
 }
 
 impl std::fmt::Display for Metrics {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
-            f,
+            formatter,
             "\\fs{}\\fscx{}\\fsp{}",
             num(self.em * self.ratio),
             num(self.fscx),
@@ -507,34 +485,34 @@ impl std::fmt::Display for Metrics {
 /// the plane with it, and one script can only declare one `PlayRes`.
 #[derive(Clone, Copy, Debug)]
 struct Scale {
-    sx: f32,
-    sy: f32,
+    sx: f64,
+    sy: f64,
 }
 
 impl Scale {
     fn to(plane: (i32, i32), caption: &Caption) -> Scale {
         let sx = if caption.plane_width > 0 {
-            plane.0 as f32 / caption.plane_width as f32
+            f64::from(plane.0) / f64::from(caption.plane_width)
         } else {
             1.0
         };
         let sy = if caption.plane_height > 0 {
-            plane.1 as f32 / caption.plane_height as f32
+            f64::from(plane.1) / f64::from(caption.plane_height)
         } else {
             1.0
         };
         Scale { sx, sy }
     }
 
-    fn x(&self, v: i32) -> String {
-        num(v as f32 * self.sx)
+    fn x(self, v: i32) -> String {
+        num(f64::from(v) * self.sx)
     }
 
-    fn y(&self, v: i32) -> String {
-        num(v as f32 * self.sy)
+    fn y(self, v: i32) -> String {
+        num(f64::from(v) * self.sy)
     }
 
-    fn yf(&self, v: f32) -> String {
+    fn yf(self, v: f64) -> String {
         num(v * self.sy)
     }
 }
@@ -593,11 +571,17 @@ fn timestamp(ms: i64) -> String {
     )
 }
 
-/// A number with no more precision than it needs — `36`, not `36.00`.
-fn num(v: f32) -> String {
+fn num(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
     let rounded = (v * 100.0).round() / 100.0;
+    if !rounded.is_finite() {
+        return "0".to_string();
+    }
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
     if rounded.fract() == 0.0 {
-        format!("{}", rounded as i64)
+        format!("{rounded:.0}")
     } else {
         format!("{rounded}")
     }
@@ -616,7 +600,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CharBody, CharStyle};
+    use crate::model::{CharStyle, Enclosure, WritingMode};
 
     fn cell(x: i32, y: i32, text: &str) -> CaptionChar {
         CaptionChar {
@@ -630,20 +614,18 @@ mod tests {
             char_height: 36,
             char_horizontal_spacing: 4,
             char_vertical_spacing: 24,
-            // MSZ: half width, full height — how a Japanese caption fits ~34
-            // characters on a line, and the common case by far.
             char_horizontal_scale: 0.5,
             char_vertical_scale: 1.0,
             text_color: Rgba::new(255, 255, 255, 255),
             back_color: Rgba::new(0, 0, 0, 128),
             stroke_color: Rgba::TRANSPARENT,
             style: CharStyle::default(),
-            enclosure: Default::default(),
+            enclosure: Enclosure::default(),
         }
     }
 
     fn caption_of(chars: Vec<CaptionChar>) -> Caption {
-        let width = chars.iter().map(|c| c.section_width()).sum();
+        let width = chars.iter().map(CaptionChar::section_width).sum();
         let (x, y) = (chars[0].x, chars[0].y);
         let height = chars[0].section_height();
         Caption {
@@ -653,7 +635,7 @@ mod tests {
                 y,
                 width,
                 height,
-                writing_mode: Default::default(),
+                writing_mode: WritingMode::default(),
                 is_ruby: false,
             }],
             pts_ms: Some(0),
@@ -686,11 +668,10 @@ mod tests {
         assert!(script.contains(DEFAULT_FONT), "{script}");
     }
 
-    /// The whole point of ASS over WebVTT: the caption lands where it was sent.
+    /// The whole point of ASS over `WebVTT`: the caption lands where it was sent.
     #[test]
     fn a_region_is_positioned_at_its_own_cell() {
         let script = render(caption_of(vec![cell(120, 400, "あ")]));
-        // x as sent; y through the middle of a 60-tall cell (36 + 24 spacing).
         assert!(script.contains("\\an4\\pos(120,430)"), "{script}");
     }
 
@@ -701,7 +682,6 @@ mod tests {
     fn half_width_cells_squeeze_the_glyph_and_keep_the_pitch() {
         let script = render(caption_of(vec![cell(120, 400, "あ"), cell(140, 400, "い")]));
         assert!(script.contains("\\fs36\\fscx50\\fsp4"), "{script}");
-        // Both cells are one Dialogue: same metrics, contiguous.
         assert_eq!(script.matches("Dialogue: 1,").count(), 1, "{script}");
         assert!(script.contains("あい"), "{script}");
     }
@@ -724,12 +704,9 @@ mod tests {
             }],
             &Options::default(),
         );
-        // 36 × 1.395, while everything derived from the em is untouched: the
-        // glyph still fills its cell and the pen still advances by the pitch.
         assert!(script.contains("\\fs50.22\\fscx100\\fsp4"), "{script}");
-        // And the style's own size follows the same convention.
         assert!(
-            script.contains(&format!("{},50.22,", DEFAULT_FONT)),
+            script.contains(&format!("{DEFAULT_FONT},50.22,")),
             "{script}"
         );
     }
@@ -737,7 +714,6 @@ mod tests {
     #[test]
     fn the_background_is_a_filled_cell_not_an_outline() {
         let script = render(caption_of(vec![cell(120, 400, "あ"), cell(140, 400, "い")]));
-        // Two 20-wide cells, 60 tall, at the region's own corner.
         assert!(
             script.contains(
                 "{\\an7\\pos(120,400)\\p1\\bord0\\shad0\\1c&H000000&\\1a&H7F&}m 0 0 l 40 0 l 40 60 l 0 60"
@@ -756,12 +732,11 @@ mod tests {
         second.text_color = Rgba::new(255, 255, 0, 255);
         let script = render(caption_of(vec![cell(120, 400, "あ"), second]));
         assert_eq!(script.matches("Dialogue: 1,").count(), 1, "{script}");
-        // BGR, and opaque is alpha 00.
         assert!(script.contains("\\1c&HFFFFFF&\\1a&H00&"), "{script}");
         assert!(script.contains("あ{\\1c&H00FFFF&\\1a&H00&}い"), "{script}");
     }
 
-    /// Ruby is the other thing ASS keeps that WebVTT cannot: it is a region
+    /// Ruby is the other thing ASS keeps that `WebVTT` cannot: it is a region
     /// like any other, at its own size, above the line it belongs to.
     #[test]
     fn ruby_is_kept_at_its_own_size() {
@@ -778,7 +753,7 @@ mod tests {
             width: ruby.section_width(),
             height: ruby.section_height(),
             chars: vec![ruby],
-            writing_mode: Default::default(),
+            writing_mode: WritingMode::default(),
             is_ruby: true,
         });
         let script = render(caption);
@@ -801,7 +776,7 @@ mod tests {
         let rows = [0b1111u8, 0b0110, 0b0110, 0b0110];
         let mut bits = 0u16;
         for (i, row) in rows.iter().enumerate() {
-            bits |= (*row as u16) << (12 - i * 4);
+            bits |= u16::from(*row) << (12 - i * 4);
         }
         Drcs {
             width: 4,
@@ -828,13 +803,10 @@ mod tests {
         let script = render(drcs_caption(0x41, vec![drcs]));
 
         assert!(!script.contains(GETA), "drawn, not substituted:\n{script}");
-        // The cell is 18 wide (36 × 0.5) and 36 tall, the bitmap 4 × 4.
         assert!(
             script.contains("\\p1\\bord0\\shad0\\fscx450\\fscy900"),
             "{script}"
         );
-        // Two rectangles, in reading order: the full top row, then the column
-        // below it merged down three rows rather than drawn as three.
         assert!(
             script.contains("}m 0 0 l 4 0 l 4 1 l 0 1 m 1 1 l 3 1 l 3 4 l 1 4{\\p0}"),
             "{script}"
@@ -851,26 +823,20 @@ mod tests {
             0x41,
             vec![cell(120, 400, "あ"), drcs, cell(160, 400, "い")],
         ));
-        // Text before, glyph, text after — three lines, each positioned.
         assert_eq!(script.matches("Dialogue: 1,").count(), 3, "{script}");
         assert!(script.contains("\\pos(120,430)"), "{script}");
         assert!(script.contains("\\pos(140,412)"), "{script}");
         assert!(script.contains("\\pos(160,430)"), "{script}");
     }
 
-    /// Deeper glyphs use their extra levels as coverage. ASS fills a path with
-    /// one colour, so each level becomes its own drawing at its own alpha.
     #[test]
-    // The literal below is grouped by pixel, two bits each, not by nibble.
-    #[allow(clippy::unusual_byte_groupings)]
     fn a_multi_level_glyph_becomes_one_drawing_per_level() {
         let mut glyph = stencil();
         glyph.depth = 4;
         glyph.depth_bits = 2;
-        // Two pixels wide: levels 1 and 3 on the first row, nothing after.
         glyph.width = 2;
         glyph.height = 1;
-        glyph.pixels = vec![0b01_11_0000];
+        glyph.pixels = vec![0b01_11_00_00];
 
         let mut drcs = cell(120, 400, "");
         drcs.body = CharBody::Drcs { code: 0x41 };
@@ -878,7 +844,6 @@ mod tests {
         caption.drcs.insert(0x41, glyph);
         let script = render(caption);
 
-        // A third of the way opaque, and fully opaque. Nothing for level 2.
         assert!(
             script.contains("\\1a&HAA&}m 0 0 l 1 0 l 1 1 l 0 1"),
             "{script}"
@@ -887,7 +852,6 @@ mod tests {
             script.contains("\\1a&H00&}m 1 0 l 2 0 l 2 1 l 1 1"),
             "{script}"
         );
-        // \fscy only ever appears on a glyph drawing, so it counts them.
         assert_eq!(script.matches("\\fscy").count(), 2, "one drawing per level");
     }
 
@@ -920,7 +884,14 @@ mod tests {
             &Options::default(),
         );
         assert!(script.contains("PlayResX: 960"), "{script}");
-        // 360 × 960/720 = 480; the cell's middle, 240 + 30, × 540/480 = 303.75.
         assert!(script.contains("\\pos(480,303.75)"), "{script}");
+    }
+
+    #[test]
+    fn non_finite_numbers_render_as_zero() {
+        assert_eq!(num(f64::NAN), "0");
+        assert_eq!(num(f64::INFINITY), "0");
+        assert_eq!(num(f64::NEG_INFINITY), "0");
+        assert_eq!(num(-0.001), "0");
     }
 }

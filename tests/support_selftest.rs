@@ -11,7 +11,7 @@ use arib_caption::ts::{
     CaptionStream, PacketSplitter, PesAssembler, ServiceScanner, TS_PACKET_SIZE,
 };
 use support::ts::{
-    caption_pes, pat_section, pmt_section, superimpose_pes, ElementaryStream, TsWriter,
+    ElementaryStream, TsWriter, caption_pes, pat_section, pmt_section, superimpose_pes,
 };
 
 fn packets(bytes: &[u8]) -> Vec<[u8; TS_PACKET_SIZE]> {
@@ -32,7 +32,7 @@ fn packets(bytes: &[u8]) -> Vec<[u8; TS_PACKET_SIZE]> {
 /// this is the direct check.
 fn assert_is_null_packet(packet: &[u8; TS_PACKET_SIZE]) {
     assert_eq!(packet[0], 0x47, "null packet keeps the sync byte");
-    let pid = ((packet[1] as u16 & 0x1F) << 8) | packet[2] as u16;
+    let pid = (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2]);
     assert_eq!(pid, 0x1FFF, "null packets carry the reserved PID 0x1FFF");
     assert_eq!(
         packet[3] & 0x30,
@@ -62,10 +62,6 @@ fn the_writer_emits_whole_packets_the_splitter_accepts() {
     assert_eq!(packets[0][3] & 0x0F, 0);
     assert_eq!(packets[1][3] & 0x0F, 1, "continuity counter advances");
 
-    // State the stuffing property outright rather than inferring it from a
-    // reassembled payload matching: a 3-byte payload must carry an
-    // adaptation field (AFC = 11) whose length pads out to exactly 184
-    // bytes of packet body, not filler appended after the payload.
     assert_eq!(
         packets[0][3] & 0x30,
         0x30,
@@ -73,12 +69,9 @@ fn the_writer_emits_whole_packets_the_splitter_accepts() {
     );
     assert_eq!(
         packets[0][4],
-        (TS_PACKET_SIZE - 5 - 3) as u8,
+        u8::try_from(TS_PACKET_SIZE - 5 - 3).unwrap(),
         "adaptation_field_length pads exactly to the packet boundary"
     );
-    // The second packet's payload fills all 184 available bytes, so it
-    // carries no adaptation field at all (AFC = 01) -- the other half of the
-    // same property.
     assert_eq!(
         packets[1][3] & 0x30,
         0x10,
@@ -91,10 +84,6 @@ fn a_caption_pes_reassembles_with_its_pts() {
     let body = [0x80u8, 0xFF, 0xF0, 0x04, 0x00, 0x00, 0x00, 0x00];
     let mut writer = TsWriter::new();
     writer.payload(0x0130, &caption_pes(&body, 900_000));
-    // The PES fits in one packet; PacketSplitter needs a second sync byte
-    // 188 bytes later before it will trust the first one, so pad with a
-    // null packet the way a real muxer would rather than leave the stream
-    // one packet long -- see TsWriter::null_packet.
     writer.null_packet();
     let bytes = writer.finish();
 
@@ -125,8 +114,6 @@ fn a_superimpose_pes_reassembles_without_one() {
     let body = [0x81u8, 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00];
     let mut writer = TsWriter::new();
     writer.payload(0x0138, &superimpose_pes(&body));
-    // Same one-packet-stream shape as the caption PES test above; pad with a
-    // null packet so PacketSplitter has a second sync byte to confirm on.
     writer.null_packet();
     let bytes = writer.finish();
 
@@ -237,7 +224,6 @@ fn the_pmt_spans_more_than_one_packet_and_the_scanner_still_reads_it() {
 
 #[test]
 fn the_section_crc_is_the_mpeg_2_one() {
-    // MPEG-2 systems CRC-32 of "123456789" is 0x0376E6E7.
     assert_eq!(support::ts::mpeg_crc32(b"123456789"), 0x0376_E6E7);
 }
 
@@ -281,8 +267,6 @@ fn the_pat_and_pmt_crc_bytes_are_the_big_endian_crc_of_everything_before_them() 
     }
 }
 
-// ── ARIB STD-B24 body encoders ──────────────────────────────────────
-
 use arib_caption::model::CaptionKind;
 use arib_caption::pes::{DataGroup, Tmd};
 use arib_caption::{Decoder, Options};
@@ -291,9 +275,7 @@ use support::fixtures;
 
 #[test]
 fn kanji_bytes_are_the_euc_jp_bytes_with_the_high_bit_cleared() {
-    // 。 is row 1 column 3 of JIS X 0208, which EUC-JP sends as A1 A3.
     assert_eq!(b24::kanji("。"), vec![0x21, 0x23]);
-    // テスト is katakana in the kanji plane, row 5.
     assert_eq!(
         b24::kanji("テスト"),
         vec![0x25, 0x46, 0x25, 0x39, 0x25, 0x48]
@@ -320,7 +302,6 @@ fn the_decoder_reads_back_what_the_encoder_wrote() {
     assert_eq!(caption.text, "字幕➡⁉");
     assert!(caption.clear_screen);
     assert_eq!(caption.pts_ms, Some(1_234));
-    // APS row 1, column 2, against profile A's 40x60 section.
     assert_eq!((caption.regions[0].x, caption.regions[0].y), (80, 60));
 }
 
@@ -344,7 +325,6 @@ fn the_drcs_stencil_packs_to_its_pinned_md5() {
     let levels = b24::drcs_stencil();
     assert_eq!(levels.len(), 36 * 36);
     let packed = b24::pack_two_bit(&levels);
-    // 36 x 36 pixels at 2 bits, no row padding: exactly 324 bytes.
     assert_eq!(packed.len(), 324);
     assert_eq!(
         format!("{:x}", md5::compute(&packed)),
@@ -366,17 +346,14 @@ fn the_drcs_unit_defines_a_glyph_the_statement_can_draw() {
     let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
     let mut caption = None;
     for packet in packets(&bytes) {
-        if let Some(pes) = assembler.push(&packet) {
-            if let Some(c) = decoder.decode(&pes.payload, pes.pts_ms()).expect("decodes") {
-                caption = Some(c);
-            }
+        if let Some(pes) = assembler.push(&packet)
+            && let Some(c) = decoder.decode(&pes.payload, pes.pts_ms()).expect("decodes")
+        {
+            caption = Some(c);
         }
     }
     let caption = caption.expect("the statement PES produced a caption");
 
-    // character_code 0x4121 is DRCS-1 (high nibble 1) code 0x21; parse_drcs
-    // keys it as (map_index << 16) | code, so this key only comes out right
-    // if character_code was decomposed correctly.
     assert_eq!(
         caption.drcs.len(),
         1,
@@ -438,7 +415,7 @@ fn the_data_group_crc_is_the_ccitt_one() {
     assert_eq!(b24::crc16(b"123456789"), 0x31C3);
 }
 
-/// ARIB's data group ends in a CRC_16 that `src/pes.rs` never reads (it
+/// ARIB's data group ends in a `CRC_16` that `src/pes.rs` never reads (it
 /// bounds the body by `data_group_size` and stops), so nothing short of an
 /// external validator — or reproducing that validator's check here — would
 /// ever catch its absence. This is that check: recompute CRC-16 over the
@@ -468,10 +445,6 @@ fn every_emitted_data_group_ends_in_a_crc16_whose_residue_is_zero() {
     payloads.push(b24::statement_payload(0x80, 1, &drcs_unit));
 
     for payload in payloads {
-        // payload[0..3] is data_identifier / private_stream_id /
-        // PES_data_packet_header_length — not part of the data group.
-        // payload[3..] is data_group_id through the trailing CRC_16 itself:
-        // exactly the span CRC_16 covers, plus the two bytes it produced.
         assert_eq!(
             b24::crc16(&payload[3..]),
             0,
@@ -489,7 +462,7 @@ fn every_emitted_data_group_ends_in_a_crc16_whose_residue_is_zero() {
 /// the (0, 0) every other path in this file would produce.
 #[test]
 fn the_csi_preamble_reaches_display_position_and_format_controls() {
-    let entry = &fixtures::CAPTION_SCRIPT[6]; // line(0, 0, "普通の行"): no ruby, no MSZ
+    let entry = &fixtures::CAPTION_SCRIPT[6];
     assert_eq!(entry.text, "普通の行");
     assert_eq!((entry.row, entry.column), (0, 0));
 
@@ -507,14 +480,7 @@ fn the_csi_preamble_reaches_display_position_and_format_controls() {
     );
     assert_eq!(caption.regions.len(), 1);
     let region = &caption.regions[0];
-    // CSI SDP put the display area's origin at (58, 29); APS(0, 0) then
-    // placed the character at that origin. Every other statement in this
-    // file (built without the preamble) sits at (0, 0), so this value can
-    // only come from handle_csi's SDP branch actually running.
     assert_eq!((region.x, region.y), (58, 29), "CSI SDP set area_x/area_y");
-    // 4 kanji-plane characters, each a 40x60 section (36 + 4 h-spacing by
-    // 36 + 24 v-spacing — CSI SHS/SVS/SSM re-asserting profile A's own
-    // defaults, the same values a real broadcast resends after every CS).
     assert_eq!(
         (region.width, region.height),
         (4 * 40, 60),

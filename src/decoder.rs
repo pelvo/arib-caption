@@ -17,19 +17,21 @@
 
 use std::collections::HashMap;
 
-use crate::b24::charset::{self, SizeContext, GETA};
+use crate::b24::DEFAULT_MACROS;
+use crate::b24::charset::{self, GETA, SizeContext};
 use crate::b24::codesets::{self, Codeset, GraphicSet};
 use crate::b24::controls::{c0, c1, csi, esc};
 use crate::b24::tables::CLUT;
-use crate::b24::DEFAULT_MACROS;
 use crate::model::{
     Caption, CaptionChar, CaptionKind, CaptionRegion, CharBody, CharStyle, Drcs, Duration,
     Enclosure, Encoding, Profile, Rgba, WritingMode,
 };
 use crate::pes::{self, DataGroup, DataUnitKind, Group, ParseError};
 
+/// Errors returned while decoding a caption PES payload into a [`Caption`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
+    /// Underlying PES data-group framing failed to parse.
     Pes(ParseError),
     /// The data group parsed but its contents contradict the standard in a way
     /// that leaves nothing to salvage.
@@ -37,15 +39,22 @@ pub enum DecodeError {
 }
 
 impl std::fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DecodeError::Pes(e) => write!(f, "{e}"),
-            DecodeError::Malformed(m) => write!(f, "malformed: {m}"),
+            DecodeError::Pes(e) => write!(formatter, "{e}"),
+            DecodeError::Malformed(m) => write!(formatter, "malformed: {m}"),
         }
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DecodeError::Pes(e) => Some(e),
+            DecodeError::Malformed(_) => None,
+        }
+    }
+}
 
 impl From<ParseError> for DecodeError {
     fn from(e: ParseError) -> Self {
@@ -93,6 +102,7 @@ fn writing_mode_for_swf(swf: u8) -> Option<WritingMode> {
     }
 }
 
+/// Decoder configuration controlling profile, language selection, and MSZ substitutions.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Full-seg (A) or one-seg (C). Decides the default graphic sets and plane.
@@ -102,7 +112,7 @@ pub struct Options {
     pub language_id: u8,
     /// Under MSZ (half-width) mode, emit halfwidth ASCII rather than the
     /// fullwidth forms the code set nominally maps to. Wanted for text output
-    /// (WebVTT, ASS): a fullwidth `Ａ` in a half-width cell reads as a typo.
+    /// (`WebVTT`, ASS): a fullwidth `Ａ` in a half-width cell reads as a typo.
     pub replace_msz_fullwidth_ascii: bool,
     /// The same for Japanese punctuation and kana (。「」、・ー).
     ///
@@ -111,7 +121,7 @@ pub struct Options {
     /// switching this on rewrites ordinary prose: 「キャラクター」 comes out as
     /// 「キャラクタｰ」, a halfwidth long-vowel mark inside fullwidth kana. In a
     /// bitmap renderer, where the cell really is half as wide, it is the right
-    /// glyph; in a browser drawing a WebVTT cue it just looks broken. A pixel
+    /// glyph; in a browser drawing a `WebVTT` cue it just looks broken. A pixel
     /// renderer should turn it on.
     pub replace_msz_fullwidth_japanese: bool,
 }
@@ -127,24 +137,48 @@ impl Default for Options {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharScale {
+    Half,
+    Normal,
+    Double,
+}
+
+impl CharScale {
+    const fn as_f32(self) -> f32 {
+        match self {
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+            Self::Double => 2.0,
+        }
+    }
+
+    const fn scale_dots(self, dots: i32) -> i32 {
+        match self {
+            Self::Half => dots.div_euclid(2),
+            Self::Normal => dots,
+            Self::Double => dots.saturating_mul(2),
+        }
+    }
+}
+
 /// Decodes one caption service.
 ///
 /// Feed it the PES payloads of a single PID in order. State persists between
 /// calls, which is required rather than incidental: the management data that
 /// sets the plane size arrives in its own PES, and the graphic sets a statement
 /// designates hold until the next one changes them.
+#[derive(Debug)]
 pub struct Decoder {
     kind: CaptionKind,
     options: Options,
     encoding: Encoding,
 
-    // ── code set state ──
     gx: [Codeset; 4],
     gl: usize,
     gr: usize,
     drcs_maps: Vec<HashMap<u16, Drcs>>,
 
-    // ── writing format ──
     swf: u8,
     plane_width: i32,
     plane_height: i32,
@@ -156,15 +190,13 @@ pub struct Decoder {
     char_height: i32,
     char_h_spacing: i32,
     char_v_spacing: i32,
-    char_h_scale: f32,
-    char_v_scale: f32,
+    char_h_scale: CharScale,
+    char_v_scale: CharScale,
 
-    // ── pen ──
     pos_inited: bool,
     pos_x: i32,
     pos_y: i32,
 
-    // ── styling ──
     palette: usize,
     text_color: Rgba,
     back_color: Rgba,
@@ -172,7 +204,6 @@ pub struct Decoder {
     style: CharStyle,
     enclosure: Enclosure,
 
-    // ── per-caption accumulation ──
     regions: Vec<CaptionRegion>,
     text: String,
     drcs_used: HashMap<u32, Drcs>,
@@ -185,6 +216,8 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// Creates a new decoder for `kind` with the given [`Options`].
+    #[must_use]
     pub fn new(kind: CaptionKind, options: Options) -> Self {
         let mut decoder = Self {
             kind,
@@ -205,8 +238,8 @@ impl Decoder {
             char_height: 36,
             char_h_spacing: 4,
             char_v_spacing: 24,
-            char_h_scale: 1.0,
-            char_v_scale: 1.0,
+            char_h_scale: CharScale::Normal,
+            char_v_scale: CharScale::Normal,
             pos_inited: false,
             pos_x: 0,
             pos_y: 0,
@@ -242,6 +275,13 @@ impl Decoder {
     ///
     /// Returns `None` for a payload that legitimately produces no caption:
     /// management data, a retransmission, or another language's statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Pes`] when the PES payload is malformed or
+    /// truncated, or [`DecodeError::Malformed`] when `data_identifier` does not
+    /// match this decoder's [`CaptionKind`] or declares a reserved writing
+    /// format.
     pub fn decode(
         &mut self,
         payload: &[u8],
@@ -262,16 +302,10 @@ impl Decoder {
 
         match &parsed.group {
             DataGroup::Management(m) => {
-                // Management data repeats within its interleave group; only the
-                // first copy means anything (ARIB TR-B14 4.2.4).
                 if self.prev_management_group == Some(parsed.header.group) {
                     return Ok(None);
                 }
 
-                // Validate the selected language before committing any of the
-                // management state. In particular, a reserved format must not
-                // poison duplicate suppression or replace the prior epoch's
-                // usable writing format.
                 let selected = m
                     .languages
                     .iter()
@@ -296,8 +330,6 @@ impl Decoder {
                 }
                 self.reset_state();
 
-                // DRCS definitions may arrive with the management data, and
-                // apply to the statements that follow.
                 for unit in m.units() {
                     let unit = unit?;
                     self.handle_unit(unit.kind, unit.bytes);
@@ -341,14 +373,9 @@ impl Decoder {
             DataUnitKind::StatementBody => self.parse_statement_body(bytes),
             DataUnitKind::Drcs1 => self.parse_drcs(bytes, 1),
             DataUnitKind::Drcs2 => self.parse_drcs(bytes, 2),
-            // Bitmap, geometric shape and colour map units are presentation
-            // data no text or ASS rendering can carry; a pixel renderer may
-            // want them one day.
             _ => {}
         }
     }
-
-    // ── state resets ────────────────────────────────────────────────
 
     fn reset_graphic_sets(&mut self) {
         self.gx = match (self.encoding, self.options.profile) {
@@ -358,8 +385,6 @@ impl Decoder {
                 codesets::LATIN_EXTENSION,
                 codesets::LATIN_SPECIAL,
             ],
-            // One-seg leads with DRCS because its captions are largely drawn
-            // glyphs, not text.
             (_, Profile::C) => [
                 codesets::DRCS_1,
                 codesets::ALPHANUMERIC,
@@ -381,14 +406,7 @@ impl Decoder {
         match self.options.profile {
             Profile::A => {
                 let (w, h, hs, vs) = match self.swf {
-                    // The legacy formats keep the crate's historical fallback
-                    // geometry. Their exact density metrics remain deferred.
-                    0..=4 => (960, 540, 4, 24),
-                    5 => (1920, 1080, 4, 24),
-                    // Newly recognized modes reuse their density family's
-                    // established spacing; this is not a Windows-parity claim.
-                    6 => (1920, 1080, 4, 24),
-                    7 => (960, 540, 4, 24),
+                    5 | 6 => (1920, 1080, 4, 24),
                     8 => (960, 540, 12, 24),
                     9 => (720, 480, 4, 16),
                     10 => (720, 480, 8, 24),
@@ -429,14 +447,12 @@ impl Decoder {
         self.pos_inited = false;
         self.pos_x = 0;
         self.pos_y = 0;
-        if self.encoding == Encoding::Latin {
-            // Latin captions are written in MSZ by default.
-            self.char_h_scale = 0.5;
-            self.char_v_scale = 1.0;
+        self.char_h_scale = if self.encoding == Encoding::Latin {
+            CharScale::Half
         } else {
-            self.char_h_scale = 1.0;
-            self.char_v_scale = 1.0;
-        }
+            CharScale::Normal
+        };
+        self.char_v_scale = CharScale::Normal;
         self.style = CharStyle::default();
         self.stroke_color = Rgba::TRANSPARENT;
         self.enclosure = Enclosure::default();
@@ -445,8 +461,6 @@ impl Decoder {
         self.text_color = CLUT[0][7];
         self.back_color = CLUT[0][8];
     }
-
-    // ── statement body ──────────────────────────────────────────────
 
     fn parse_statement_body(&mut self, data: &[u8]) {
         let mut offset = 0usize;
@@ -461,7 +475,6 @@ impl Decoder {
                 } else if ch == 0xc2
                     && matches!(rest.get(1), Some(next) if (0x80..=0x9f).contains(next))
                 {
-                    // C1 codes appear as their UTF-8 two-byte form.
                     self.handle_c1(&rest[1..]).map(|n| n + 1)
                 } else {
                     self.handle_utf8(rest)
@@ -478,9 +491,6 @@ impl Decoder {
                 Some(1)
             };
 
-            // None means the body ended inside a control code. Keep what was
-            // decoded — the alternative is dropping a whole subtitle because
-            // its last byte went missing.
             match consumed {
                 Some(0) | None => return,
                 Some(n) => offset += n,
@@ -490,7 +500,6 @@ impl Decoder {
 
     fn handle_c0(&mut self, data: &[u8]) -> Option<usize> {
         Some(match data[0] {
-            c0::NUL | c0::BEL | c0::CAN | c0::RS | c0::US => 1,
             c0::APB => {
                 self.move_character_path(-1);
                 1
@@ -508,8 +517,6 @@ impl Decoder {
                 1
             }
             c0::CS => {
-                // Clear screen: the caption that carries it ends whatever was
-                // on display, which is how an indefinite caption terminates.
                 self.reset_state();
                 self.clear_screen = true;
                 1
@@ -528,7 +535,7 @@ impl Decoder {
                 1
             }
             c0::PAPF => {
-                let step = (*data.get(1)? & 0b0011_1111) as i32;
+                let step = i32::from(*data.get(1)? & 0b0011_1111);
                 self.move_character_path(step);
                 2
             }
@@ -545,15 +552,12 @@ impl Decoder {
                 1 + n
             }
             c0::APS => {
-                let line = (*data.get(1)? & 0b0011_1111) as i32;
-                let character = (*data.get(2)? & 0b0011_1111) as i32;
+                let line = i32::from(*data.get(1)? & 0b0011_1111);
+                let character = i32::from(*data.get(2)? & 0b0011_1111);
                 self.set_active_position(line, character);
                 3
             }
             c0::SP => {
-                // A space is ideographic unless the text is Latin, UTF-8, or in
-                // half-width mode — where a fullwidth space would open a gap
-                // twice the size of the surrounding characters.
                 let ideographic = self.encoding == Encoding::JisB24
                     && !(self.options.replace_msz_fullwidth_ascii && self.is_msz());
                 self.push_text(if ideographic { "\u{3000}" } else { " " }, None);
@@ -586,14 +590,12 @@ impl Decoder {
                 self.gr = 3;
                 1
             }
-            // Two-byte set designation: ESC 0x24 [0x28..0x2B] F
             0x24 => {
                 let second = *data.get(1)?;
                 if (0x28..=0x2b).contains(&second) {
                     let index = (second - 0x28) as usize;
                     let third = *data.get(2)?;
                     if third == 0x20 {
-                        // Two-byte DRCS.
                         let f = *data.get(3)?;
                         if let Some(set) = codesets::drcs_set_by_final(f) {
                             self.gx[index] = Codeset { bytes: 2, ..set };
@@ -606,14 +608,12 @@ impl Decoder {
                         3
                     }
                 } else {
-                    // ESC 0x24 F designates into G0.
                     if let Some(set) = codesets::g_set_by_final(second) {
                         self.gx[0] = set;
                     }
                     2
                 }
             }
-            // One-byte set designation: ESC [0x28..0x2B] F
             0x28..=0x2b => {
                 let index = (data[0] - 0x28) as usize;
                 let second = *data.get(1)?;
@@ -636,7 +636,6 @@ impl Decoder {
 
     fn handle_c1(&mut self, data: &[u8]) -> Option<usize> {
         Some(match data[0] {
-            c1::DEL => 1,
             c1::BKF..=c1::WHF => {
                 self.text_color = CLUT[self.palette][(data[0] - c1::BKF) as usize];
                 1
@@ -644,7 +643,6 @@ impl Decoder {
             c1::COL => {
                 let p1 = *data.get(1)?;
                 if p1 == 0x20 {
-                    // Palette select. Indexes above 7 are unused in practice.
                     self.palette = (*data.get(2)? & 0x07) as usize;
                     3
                 } else if (0x48..=0x7f).contains(&p1) {
@@ -660,34 +658,33 @@ impl Decoder {
                 }
             }
             c1::SSZ => {
-                self.char_h_scale = 0.5;
-                self.char_v_scale = 0.5;
+                self.char_h_scale = CharScale::Half;
+                self.char_v_scale = CharScale::Half;
                 1
             }
             c1::MSZ => {
-                self.char_h_scale = 0.5;
-                self.char_v_scale = 1.0;
+                self.char_h_scale = CharScale::Half;
+                self.char_v_scale = CharScale::Normal;
                 1
             }
             c1::NSZ => {
-                self.char_h_scale = 1.0;
-                self.char_v_scale = 1.0;
+                self.char_h_scale = CharScale::Normal;
+                self.char_v_scale = CharScale::Normal;
                 1
             }
             c1::SZX => {
                 match *data.get(1)? {
-                    0x41 => self.char_v_scale = 2.0,
-                    0x44 => self.char_h_scale = 2.0,
+                    0x41 => self.char_v_scale = CharScale::Double,
+                    0x44 => self.char_h_scale = CharScale::Double,
                     0x45 => {
-                        self.char_h_scale = 2.0;
-                        self.char_v_scale = 2.0;
+                        self.char_h_scale = CharScale::Double;
+                        self.char_v_scale = CharScale::Double;
                     }
-                    // Other values are unused per ARIB TR-B14.
                     _ => {}
                 }
                 2
             }
-            c1::FLC | c1::POL | c1::WMM => {
+            c1::FLC | c1::POL | c1::WMM | c1::RPC => {
                 data.get(1)?;
                 2
             }
@@ -703,18 +700,10 @@ impl Decoder {
                 let p1 = *data.get(1)?;
                 let p2 = *data.get(2)?;
                 if p1 == 0x20 {
-                    // Wait, in units of 100 ms, accumulating across commands.
-                    let add = ((p2 & 0b0011_1111) as u32) * 100;
+                    let add = u32::from(p2 & 0b0011_1111) * 100;
                     self.wait_ms = Some(self.wait_ms.unwrap_or(0) + add);
                 }
                 3
-            }
-            // MACRO as a C1 command is unused per ARIB TR-B14; the macro
-            // *character set* (handled in handle_glgr) is what captions use.
-            c1::MACRO => 1,
-            c1::RPC => {
-                data.get(1)?;
-                2
             }
             c1::STL => {
                 self.style.underline = true;
@@ -748,16 +737,13 @@ impl Decoder {
         let mut param2 = 0u32;
         let mut param_count = 0usize;
 
-        // Parameters are decimal digits separated by 0x3B and terminated by
-        // 0x20, e.g. CSI "840;480" SP 'V'.
         while offset < data.len() {
             let b = data[offset];
             if (0x30..=0x39).contains(&b) {
                 if param_count <= 1 {
-                    // Saturating: the digit run is stream-controlled and has no
-                    // length limit, so a plain `* 10 +` overflows u32 before
-                    // any range check downstream can reject the value.
-                    param2 = param2.saturating_mul(10).saturating_add((b & 0x0f) as u32);
+                    param2 = param2
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(b & 0x0f));
                 }
             } else if b == 0x20 {
                 if param_count == 0 {
@@ -775,17 +761,16 @@ impl Decoder {
             offset += 1;
         }
 
-        offset += 1; // the F byte follows the intermediate
+        offset += 1;
         let f = *data.get(offset)?;
         match f {
             csi::SWF => {
-                if param_count == 1 {
-                    if let Ok(swf) = u8::try_from(param1) {
-                        if writing_mode_for_swf(swf).is_some() {
-                            self.swf = swf;
-                            self.reset_writing_format();
-                        }
-                    }
+                if param_count == 1
+                    && let Ok(swf) = u8::try_from(param1)
+                    && writing_mode_for_swf(swf).is_some()
+                {
+                    self.swf = swf;
+                    self.reset_writing_format();
                 }
             }
             csi::SDF => {
@@ -804,13 +789,9 @@ impl Decoder {
                     self.area_y = plane_dots(param2);
                 }
                 if !self.pos_inited {
-                    // The pen starts at the first cell on the active character
-                    // path: top-left horizontally, top-right vertically.
                     self.set_active_position(0, 0);
                 }
             }
-            // Clamped like every other geometry parameter: an unbounded ACPS
-            // reached the renderers, where `region.y * 3` then overflowed.
             csi::ACPS => self.set_absolute_pos_dots(plane_dots(param1), plane_dots(param2)),
             csi::ORN => {
                 if param1 == 0 {
@@ -838,16 +819,17 @@ impl Decoder {
                 }
                 _ => {}
             },
-            csi::PRA => self.builtin_sound = Some(param1 as u8),
-            // GSM, CCC, PLD, PLU, GAA, SRC, TCC, CFS, XCS, SCR, ACS, UED, RCS,
-            // SCS: presentation details a text or ASS rendering has no use for.
+            csi::PRA => {
+                if let Ok(sound) = u8::try_from(param1) {
+                    self.builtin_sound = Some(sound);
+                }
+            }
             _ => {}
         }
         Some(offset + 1)
     }
 
     fn handle_utf8(&mut self, data: &[u8]) -> Option<usize> {
-        // One character at a time, since the statement may end mid-sequence.
         let mut found = None;
         for len in 1..=data.len().min(4) {
             if let Ok(s) = std::str::from_utf8(&data[..len]) {
@@ -860,9 +842,10 @@ impl Decoder {
         let text = found?;
         let len = text.len_utf8();
         let cp = text as u32;
-        if (0xec00..=0xf8ff).contains(&cp) {
-            // STD-B24 maps DRCS into the private use area starting at U+EC00.
-            self.push_drcs(0, cp as u16);
+        if (0xec00..=0xf8ff).contains(&cp)
+            && let Ok(key) = u16::try_from(cp)
+        {
+            self.push_drcs(0, key);
         } else {
             self.push_text(&text.to_string(), None);
         }
@@ -888,8 +871,6 @@ impl Decoder {
         let size = self.size_context();
         match entry.set {
             GraphicSet::Macro => {
-                // A macro is a canned statement body: designate a whole set of
-                // graphic sets in one character.
                 if (0x60..=0x6f).contains(&ch) {
                     let body = DEFAULT_MACROS[(ch & 0x0f) as usize];
                     self.parse_statement_body(body);
@@ -897,9 +878,9 @@ impl Decoder {
             }
             GraphicSet::Drcs(map_index) => {
                 let key = if entry.bytes == 2 {
-                    ((ch as u16) << 8) | ch2 as u16
+                    (u16::from(ch) << 8) | u16::from(ch2)
                 } else {
-                    ch as u16
+                    u16::from(ch)
                 };
                 self.push_drcs(map_index, key);
                 self.move_character_path(1);
@@ -910,8 +891,8 @@ impl Decoder {
             | GraphicSet::AdditionalSymbols => {
                 let resolved = charset::resolve_double(
                     entry.set,
-                    (ch - 0x21) as u32,
-                    (ch2 - 0x21) as u32,
+                    u32::from(ch - 0x21),
+                    u32::from(ch2 - 0x21),
                     size,
                 );
                 self.push_text(&resolved.text, resolved.pua);
@@ -922,14 +903,10 @@ impl Decoder {
                     self.push_text(&resolved.text, resolved.pua);
                     self.move_character_path(1);
                 }
-                // A set with no text form (mosaic) consumes its byte and draws
-                // nothing, rather than aborting the statement.
             }
         }
         Some(entry.bytes as usize)
     }
-
-    // ── DRCS ────────────────────────────────────────────────────────
 
     fn parse_drcs(&mut self, data: &[u8], byte_count: usize) {
         let Some(&number_of_code) = data.first() else {
@@ -941,7 +918,7 @@ impl Decoder {
             if offset + 3 > data.len() {
                 return;
             }
-            let character_code = ((data[offset] as u16) << 8) | data[offset + 1] as u16;
+            let character_code = (u16::from(data[offset]) << 8) | u16::from(data[offset + 1]);
             let number_of_font = data[offset + 2];
             offset += 3;
 
@@ -956,13 +933,11 @@ impl Decoder {
                     if offset + 3 > data.len() {
                         return;
                     }
-                    let depth = data[offset] as u32 + 2;
-                    let width = data[offset + 1] as u32;
-                    let height = data[offset + 2] as u32;
+                    let depth = u32::from(data[offset]) + 2;
+                    let width = u32::from(data[offset + 1]);
+                    let height = u32::from(data[offset + 2]);
                     offset += 3;
 
-                    // depth is a count of levels; the bits per pixel is how
-                    // many bits it takes to index them.
                     let depth_bits = (32 - (depth - 1).leading_zeros()).max(1);
                     let bitmap_size = (width * height * depth_bits).div_ceil(8) as usize;
                     if depth < 2 || offset + bitmap_size > data.len() {
@@ -979,16 +954,10 @@ impl Decoder {
                         depth_bits,
                         pixels,
                         md5,
-                        // Resolving a glyph to a character needs a table of
-                        // known MD5s, which is a separate piece of work; until
-                        // then a text renderer shows GETA and a pixel renderer
-                        // draws the real thing.
                         alternative: None,
                     };
 
                     if byte_count == 1 {
-                        // The set the code belongs to is encoded in the code
-                        // itself: high nibble picks DRCS-1..15.
                         let final_byte = ((character_code & 0x0f00) >> 8) as u8 + 0x40;
                         let Some(set) = codesets::drcs_set_by_final(final_byte) else {
                             continue;
@@ -1006,12 +975,11 @@ impl Decoder {
                         self.drcs_maps[0].insert(key, drcs);
                     }
                 } else {
-                    // Geometric font data — not a bitmap, and nothing here
-                    // draws it.
                     if offset + 4 > data.len() {
                         return;
                     }
-                    let length = ((data[offset + 2] as usize) << 8) | data[offset + 3] as usize;
+                    let length =
+                        (usize::from(data[offset + 2]) << 8) | usize::from(data[offset + 3]);
                     offset += 4 + length;
                 }
             }
@@ -1020,35 +988,28 @@ impl Decoder {
 
     fn push_drcs(&mut self, map_index: u8, key: u16) {
         let Some(drcs) = self.drcs_maps[map_index as usize].get(&key).cloned() else {
-            // A DRCS character whose glyph was never transmitted. GETA is what
-            // every ARIB decoder shows.
             self.push_text(&GETA.to_string(), None);
             return;
         };
-        let code = ((map_index as u32) << 16) | key as u32;
-        let body = match &drcs.alternative {
-            Some(c) => {
-                if !self.is_ruby() {
-                    self.text.push(*c);
-                }
-                CharBody::DrcsReplaced {
-                    text: c.to_string(),
-                    code,
-                }
+        let code = (u32::from(map_index) << 16) | u32::from(key);
+        let body = if let Some(c) = drcs.alternative {
+            if !self.is_ruby() {
+                self.text.push(c);
             }
-            None => {
-                if !self.is_ruby() {
-                    self.text.push(GETA);
-                }
-                CharBody::Drcs { code }
+            CharBody::DrcsReplaced {
+                text: c.to_string(),
+                code,
             }
+        } else {
+            if !self.is_ruby() {
+                self.text.push(GETA);
+            }
+            CharBody::Drcs { code }
         };
         self.drcs_used.entry(code).or_insert(drcs);
         let ch = self.make_char(body);
         self.push_char(ch);
     }
-
-    // ── character placement ─────────────────────────────────────────
 
     fn push_text(&mut self, text: &str, pua: Option<char>) {
         if !self.is_ruby() {
@@ -1071,8 +1032,8 @@ impl Decoder {
             char_height: self.char_height,
             char_horizontal_spacing: self.char_h_spacing,
             char_vertical_spacing: self.char_v_spacing,
-            char_horizontal_scale: self.char_h_scale,
-            char_vertical_scale: self.char_v_scale,
+            char_horizontal_scale: self.char_h_scale.as_f32(),
+            char_vertical_scale: self.char_v_scale.as_f32(),
             text_color: self.text_color,
             back_color: self.back_color,
             stroke_color: if self.style.stroke {
@@ -1094,27 +1055,19 @@ impl Decoder {
                 height: ch.section_height(),
                 writing_mode: self.writing_mode(),
                 is_ruby: self.is_ruby(),
-                chars: Vec::new(),
+                chars: vec![ch],
             });
-        } else {
+        } else if let Some(region) = self.regions.last_mut() {
             let ch_right = ch.x + ch.section_width();
             let ch_bottom = ch.y + ch.section_height();
-            let region = self
-                .regions
-                .last_mut()
-                .expect("a region exists after needs_new_region");
             let right = (region.x + region.width).max(ch_right);
             let bottom = (region.y + region.height).max(ch_bottom);
             region.x = region.x.min(ch.x);
             region.y = region.y.min(ch.y);
             region.width = right - region.x;
             region.height = bottom - region.y;
+            region.chars.push(ch);
         }
-        let region = self
-            .regions
-            .last_mut()
-            .expect("a region exists after needs_new_region");
-        region.chars.push(ch);
     }
 
     /// A region is a contiguous run along one character path. A position jump,
@@ -1152,30 +1105,31 @@ impl Decoder {
         }
     }
 
-    /// Half width against full height — the mode Japanese captions use for
-    /// narrow text, and the one where a fullwidth glyph looks wrong.
     fn is_msz(&self) -> bool {
-        self.char_h_scale * 2.0 == self.char_v_scale
+        matches!(
+            (self.char_h_scale, self.char_v_scale),
+            (CharScale::Half, CharScale::Normal) | (CharScale::Normal, CharScale::Double)
+        )
     }
 
-    /// Ruby (furigana) is sent as half-size text, or on profile A as text in an
-    /// 18×18 cell. Text renderings drop it; pixel renderings draw it.
     fn is_ruby(&self) -> bool {
         if self.encoding != Encoding::JisB24 {
             return false;
         }
-        (self.char_h_scale == 0.5 && self.char_v_scale == 0.5)
+        (self.char_h_scale == CharScale::Half && self.char_v_scale == CharScale::Half)
             || (self.options.profile == Profile::A
                 && self.char_width == 18
                 && self.char_height == 18)
     }
 
     fn section_width(&self) -> i32 {
-        (((self.char_width + self.char_h_spacing) as f32) * self.char_h_scale).floor() as i32
+        self.char_h_scale
+            .scale_dots(self.char_width.saturating_add(self.char_h_spacing))
     }
 
     fn section_height(&self) -> i32 {
-        (((self.char_height + self.char_v_spacing) as f32) * self.char_v_scale).floor() as i32
+        self.char_v_scale
+            .scale_dots(self.char_height.saturating_add(self.char_v_spacing))
     }
 
     fn writing_mode(&self) -> WritingMode {
@@ -1321,52 +1275,48 @@ impl Decoder {
 mod tests {
     use super::*;
 
-    /// Wrap a statement body in the data group and PES framing a decoder wants.
     fn statement_pes(body: &[u8]) -> Vec<u8> {
-        let unit_len = body.len();
-        let mut group = vec![0x00]; // TMD free
+        let unit_len = u32::try_from(body.len()).unwrap();
+        let mut group = vec![0x00];
         let loop_len = 5 + unit_len;
-        group.extend_from_slice(&[
-            (loop_len >> 16) as u8,
-            (loop_len >> 8) as u8,
-            loop_len as u8,
-        ]);
-        group.extend_from_slice(&[
-            0x1f,
-            0x20,
-            (unit_len >> 16) as u8,
-            (unit_len >> 8) as u8,
-            unit_len as u8,
-        ]);
+        group.extend_from_slice(&loop_len.to_be_bytes()[1..]);
+        group.extend_from_slice(&[0x1f, 0x20]);
+        group.extend_from_slice(&unit_len.to_be_bytes()[1..]);
         group.extend_from_slice(body);
 
         let mut payload = vec![0x80, 0xff, 0xf0];
-        // data_group_id 1 (statement, language 1), version 0, links 0.
         payload.extend_from_slice(&[0x04, 0x00, 0x00]);
-        payload.extend_from_slice(&[(group.len() >> 8) as u8, group.len() as u8]);
+        let group_len = u16::try_from(group.len()).unwrap();
+        payload.extend_from_slice(&group_len.to_be_bytes());
         payload.extend_from_slice(&group);
         payload
     }
 
     fn management_pes(format: u8, group: Group) -> Vec<u8> {
         let body = [
-            0x00, // TMD free
-            0x01, // one language
-            0x00, // language tag 0, DMF 0
+            0x00,
+            0x01,
+            0x00,
             b'j',
             b'p',
             b'n',
-            format << 4, // format, TCS 0, roll-up 0
+            format << 4,
             0x00,
             0x00,
-            0x00, // empty data-unit loop
+            0x00,
         ];
         let group_byte = match group {
             Group::A => 0x00,
             Group::B => 0x80,
         };
         let mut payload = vec![0x80, 0xff, 0xf0];
-        payload.extend_from_slice(&[group_byte, 0x00, 0x00, 0x00, body.len() as u8]);
+        payload.extend_from_slice(&[
+            group_byte,
+            0x00,
+            0x00,
+            0x00,
+            u8::try_from(body.len()).unwrap(),
+        ]);
         payload.extend_from_slice(&body);
         payload
     }
@@ -1437,7 +1387,6 @@ mod tests {
             before
         );
 
-        // Group B was not marked as consumed by the rejected management group.
         assert!(matches!(
             decoder.decode(&management_pes(9, Group::B), None),
             Ok(None)
@@ -1465,7 +1414,10 @@ mod tests {
             WritingMode::VerticalRl,
         ];
         for (swf, writing_mode) in expected.into_iter().enumerate() {
-            assert_eq!(writing_mode_for_swf(swf as u8), Some(writing_mode));
+            assert_eq!(
+                writing_mode_for_swf(u8::try_from(swf).unwrap()),
+                Some(writing_mode)
+            );
         }
         assert_eq!(writing_mode_for_swf(13), None);
     }
@@ -1521,7 +1473,7 @@ mod tests {
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
 
         for (swf, writing_mode) in modes.into_iter().enumerate() {
-            decoder.swf = swf as u8;
+            decoder.swf = u8::try_from(swf).unwrap();
             decoder.reset_state();
             assert_eq!(decoder.writing_mode(), writing_mode);
             assert_eq!((decoder.plane_width, decoder.plane_height), (960, 540));
@@ -1532,9 +1484,7 @@ mod tests {
     #[test]
     fn ordinary_vertical_glyphs_advance_downward_and_form_column_bounds() {
         let body = [
-            0x9b, b'8', 0x20, b'S', // CSI SWF 8: 960x540 vertical
-            0x1b, 0x24, 0x42, 0x0f, // kanji in G0, LS0
-            0x30, 0x21, 0x30, 0x22, // two ordinary glyphs
+            0x9b, b'8', 0x20, b'S', 0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21, 0x30, 0x22,
         ];
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
         let caption = decoder
@@ -1588,7 +1538,7 @@ mod tests {
         decoder.handle_c0(&[c0::APB]);
         assert_eq!(active_cell_position(&mut decoder), (912, 480));
 
-        decoder.handle_c0(&[c0::APS, 0x40 | 19, 0x40]);
+        decoder.handle_c0(&[c0::APS, 0x40 | 0x13, 0x40]);
         assert_eq!(active_cell_position(&mut decoder), (0, 0));
         decoder.handle_c0(&[c0::APD]);
         assert_eq!(active_cell_position(&mut decoder), (912, 0));
@@ -1611,11 +1561,11 @@ mod tests {
             0x9b,
             b'7',
             0x20,
-            b'S', // 960x540 horizontal
+            b'S',
             0x1b,
             0x24,
             0x42,
-            0x0f, // kanji in G0, LS0
+            0x0f,
             c0::APS,
             0x40,
             0x40,
@@ -1624,7 +1574,7 @@ mod tests {
             0x9b,
             b'8',
             0x20,
-            b'S', // same density, vertical
+            b'S',
             c0::APS,
             0x40,
             0x40,
@@ -1650,17 +1600,7 @@ mod tests {
     #[test]
     fn aps_positions_a_character_by_cell() {
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-        let body = [
-            0x1b,
-            0x24,
-            0x42, // designate kanji into G0
-            0x0f, // LS0
-            0x1c,
-            0x40 | 2,
-            0x40 | 3, // APS: row 2, column 3
-            0x30,
-            0x21, // ku 15, ten 0 → 亜
-        ];
+        let body = [0x1b, 0x24, 0x42, 0x0f, 0x1c, 0x40 | 2, 0x40 | 3, 0x30, 0x21];
         let caption = decoder
             .decode(&statement_pes(&body), Some(1_000))
             .expect("decodes")
@@ -1672,8 +1612,6 @@ mod tests {
         assert_eq!(caption.regions.len(), 1);
 
         let region = &caption.regions[0];
-        // Default profile A metrics: 36x36 cells, 4 and 24 of spacing → a
-        // section of 40x60.
         assert_eq!(region.x, 3 * 40);
         assert_eq!(region.y, 3 * 60 - 60);
         assert_eq!(region.height, 60);
@@ -1695,17 +1633,17 @@ mod tests {
             0x1b,
             0x24,
             0x42,
-            0x0f, //
+            0x0f,
             0x1c,
             0x40,
-            0x40, // APS(0, 0)
+            0x40,
             0x30,
             0x21,
             0x30,
-            0x22, // two characters, contiguous
+            0x22,
             0x1c,
             0x40 | 3,
-            0x40 | 10, // APS elsewhere
+            0x40 | 0x0a,
             0x30,
             0x23,
         ];
@@ -1724,17 +1662,7 @@ mod tests {
     #[test]
     fn time_control_sets_the_duration() {
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-        let body = [
-            0x1b,
-            0x24,
-            0x42,
-            0x0f,
-            0x30,
-            0x21, //
-            0x9d,
-            0x20,
-            0x40 | 23, // TIME: 2.3 s
-        ];
+        let body = [0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21, 0x9d, 0x20, 0x40 | 0x17];
         let caption = decoder
             .decode(&statement_pes(&body), None)
             .expect("decodes")
@@ -1761,12 +1689,7 @@ mod tests {
     #[test]
     fn foreground_colour_applies_from_where_it_appears() {
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-        let body = [
-            0x1b, 0x24, 0x42, 0x0f, //
-            0x30, 0x21, // white by default
-            0x83, // YLF: yellow foreground
-            0x30, 0x22,
-        ];
+        let body = [0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21, 0x83, 0x30, 0x22];
         let caption = decoder
             .decode(&statement_pes(&body), None)
             .expect("decodes")
@@ -1783,10 +1706,7 @@ mod tests {
     #[test]
     fn a_truncated_statement_keeps_what_it_got() {
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-        let body = [
-            0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21, //
-            0x1c, 0x40, // APS with its second parameter missing
-        ];
+        let body = [0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21, 0x1c, 0x40];
         let caption = decoder
             .decode(&statement_pes(&body), None)
             .expect("decodes")
@@ -1796,26 +1716,18 @@ mod tests {
 
     #[test]
     fn a_csi_geometry_parameter_beyond_any_caption_plane_cannot_overflow_the_layout() {
-        // CSI SSM assigned char_height straight from a stream parameter, and
-        // APS then evaluated (line + 1) * section_height() in i32. A cell size
-        // above roughly 33 million overflowed that multiply. The parameter is
-        // attacker-controlled: it arrives in the caption statement.
         let mut body = vec![0x9b];
         body.extend_from_slice(b"0;2000000000");
-        body.extend_from_slice(&[0x20, b'W']); // SP, SSM
-        body.extend_from_slice(&[c0::APS, 0x7f, 0x21]); // APS, line 63
+        body.extend_from_slice(&[0x20, b'W']);
+        body.extend_from_slice(&[c0::APS, 0x7f, 0x21]);
         body.extend_from_slice(&[0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21]);
 
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-        // The only requirement is that a malformed plane geometry does not
-        // panic; whether it yields a caption is not this test's business.
         let _ = decoder.decode(&statement_pes(&body), None);
     }
 
     #[test]
     fn a_csi_parameter_with_a_long_digit_run_cannot_overflow_the_accumulator() {
-        // The decimal accumulator was `param2 * 10 + digit` on a u32, so a
-        // sufficiently long digit run overflowed before any range check saw it.
         let mut body = vec![0x9b];
         body.extend_from_slice(b"0;99999999999999999999");
         body.extend_from_slice(&[0x20, b'W']);
@@ -1827,18 +1739,15 @@ mod tests {
 
     #[test]
     fn an_absolute_position_beyond_the_plane_is_clamped_before_it_reaches_a_renderer() {
-        // CSI ACPS set the caption position straight from two stream
-        // parameters. An unbounded value survived into Caption::regions, where
-        // the WebVTT renderer's `region.y * 3` overflowed i32.
         let mut body = vec![0x9b];
         body.extend_from_slice(b"2000000000;2000000000");
-        body.extend_from_slice(&[0x20, b'a']); // SP, ACPS
+        body.extend_from_slice(&[0x20, b'a']);
         body.extend_from_slice(&[0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21]);
 
         let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
-        let decoded = decoder.decode(&statement_pes(&body), None);
+        let outcome = decoder.decode(&statement_pes(&body), None);
 
-        if let Ok(Some(caption)) = decoded {
+        if let Ok(Some(caption)) = outcome {
             for region in &caption.regions {
                 assert!(
                     region.y <= MAX_PLANE_DOTS,

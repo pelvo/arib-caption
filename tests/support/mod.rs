@@ -9,7 +9,10 @@
 //! this compiles once into each test binary that declares `mod support;`. Each
 //! binary uses a different part of it, hence the blanket dead-code allowance.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration-test helper compiled into multiple test binaries that each use a subset"
+)]
 
 pub mod b24;
 pub mod fixtures;

@@ -7,8 +7,8 @@ writes the Rust equivalents, so a re-run against a newer upstream is a diff.
 """
 import re, sys, pathlib
 
-REF = pathlib.Path(sys.argv[1])          # libaribcaption checkout
-OUT = pathlib.Path(sys.argv[2])          # tables.rs
+REF = pathlib.Path(sys.argv[1])
+OUT = pathlib.Path(sys.argv[2])
 
 def arrays(path):
     """{name: [ints]} for every `inline constexpr uint32_t name[] = {...};`"""
@@ -78,8 +78,6 @@ parts = ['''//! Character conversion tables, generated — do not edit by hand.
 //! (`encoding_rs`) rather than an 7896-entry table, the same trick
 //! `libaribb24-rs` uses for EIT text. Rows 84+ are the ARIB additional
 //! symbols, which no standard encoding covers, so those are tabulated.
-
-#![allow(clippy::all)]
 
 use crate::model::Rgba;
 ''']

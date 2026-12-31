@@ -1,8 +1,8 @@
 [package]
 name = "arib-caption"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.88"
+edition = "2024"
+rust-version = "1.101"
 description = "ARIB STD-B24 closed caption decoder (ISDB caption / superimpose PES → caption model), pure Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/pelvo/arib-caption"
@@ -20,10 +20,48 @@ name = "arib-caption"
 path = "src/bin/arib-caption.rs"
 
 [dependencies]
-# JIS X 0208 / 0213 plane 2 → Unicode, reached through EUC-JP's byte forms.
-# Cheaper than an 8000-entry table and it is the same trick libaribb24-rs uses.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 encoding_rs = "0.8"
-# DRCS glyphs are keyed by the MD5 of their bitmap, which is how a glyph gets
-# matched against a table of known ones.
-md5 = "0.7"
-tuner-codec = { git = "https://github.com/pelvo/tuner-codec.git", rev = "bde9f691a021a49269e9abeea11ca64840e4f959" }
+md5 = "0.8"
+tuner-codec = { git = "https://github.com/pelvo/tuner-codec.git", rev = "0e4eaa03a717f214aa3a40c8b5e90c05425be497" }
+
+[lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+cargo = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+
+allow_attributes_without_reason = "warn"
+assertions_on_result_states = "warn"
+branches_sharing_code = "warn"
+clone_on_ref_ptr = "warn"
+deref_by_slicing = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+or_fun_call = "warn"
+redundant_clone = "warn"
+redundant_type_annotations = "warn"
+semicolon_outside_block = "warn"
+too_long_first_doc_paragraph = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"

@@ -2,7 +2,7 @@
 
 mod support;
 
-use arib_caption::ts::{pes_pts_ms, PesAssembler, PesPacket, TS_PACKET_SIZE};
+use arib_caption::ts::{PesAssembler, PesPacket, TS_PACKET_SIZE, pes_pts_ms};
 use support::fixtures;
 
 const CAPTION_PID: u16 = 0x0130;
@@ -17,20 +17,19 @@ fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; TS_PACKET_SIZ
     packet
 }
 
-/// PES header for a private_stream_1 packet with a PTS, then `body`.
+/// PES header for a `private_stream_1` packet with a PTS, then `body`.
 fn pes(body: &[u8], pts_90k: u64) -> Vec<u8> {
     let mut bytes = vec![0x00, 0x00, 0x01, 0xBD];
-    let length = 3 + 5 + body.len();
-    bytes.push((length >> 8) as u8);
-    bytes.push((length & 0xFF) as u8);
+    let length = u16::try_from(3 + 5 + body.len()).expect("PES length fits in u16");
+    bytes.extend_from_slice(&length.to_be_bytes());
     bytes.push(0x80);
-    bytes.push(0x80); // PTS present
-    bytes.push(5); // header length
-    bytes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
-    bytes.push(((pts_90k >> 22) & 0xFF) as u8);
-    bytes.push((((pts_90k >> 15) & 0x7F) as u8) << 1 | 1);
-    bytes.push(((pts_90k >> 7) & 0xFF) as u8);
-    bytes.push(((pts_90k & 0x7F) as u8) << 1 | 1);
+    bytes.push(0x80);
+    bytes.push(5);
+    bytes.push(0x21 | (u8::try_from((pts_90k >> 30) & 0x07).unwrap() << 1));
+    bytes.push(u8::try_from((pts_90k >> 22) & 0xFF).unwrap());
+    bytes.push((u8::try_from((pts_90k >> 15) & 0x7F).unwrap() << 1) | 1);
+    bytes.push(u8::try_from((pts_90k >> 7) & 0xFF).unwrap());
+    bytes.push((u8::try_from(pts_90k & 0x7F).unwrap() << 1) | 1);
     bytes.extend_from_slice(body);
     bytes
 }
@@ -47,15 +46,19 @@ fn assert_transport_damage_drops_in_progress(mark_damage: fn(&mut [u8; TS_PACKET
     let new_body = [0x80, 0xFF, 0xF0, 0x22];
     let mut assembler = PesAssembler::new(CAPTION_PID);
 
-    assert!(assembler
-        .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
+            .is_none()
+    );
     let mut damaged_tail = ts_packet(CAPTION_PID, false, 1, &old_pes[184..]);
     mark_damage(&mut damaged_tail);
     assert!(assembler.push(&damaged_tail).is_none());
-    assert!(assembler
-        .push(&ts_packet(CAPTION_PID, false, 2, &old_pes[184..]))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(CAPTION_PID, false, 2, &old_pes[184..]))
+            .is_none()
+    );
     assert!(assembler.flush().is_none());
 
     let completed = assembler
@@ -77,7 +80,6 @@ fn mark_scrambled(packet: &mut [u8; TS_PACKET_SIZE]) {
 fn reassembles_one_pes_with_pts() {
     let body = [0x80u8, 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00];
     let mut assembler = PesAssembler::new(0x130);
-    // A PES that fits in one packet completes on PES_packet_length alone.
     let output = assembler.push(&ts_packet(0x130, true, 0, &pes(&body, 90_000)));
     let packet: PesPacket = output.expect("completed PES");
     assert_eq!(packet.pts_90k, Some(90_000));
@@ -88,9 +90,11 @@ fn reassembles_one_pes_with_pts() {
 #[test]
 fn ignores_other_pids() {
     let mut assembler = PesAssembler::new(0x130);
-    assert!(assembler
-        .push(&ts_packet(0x100, true, 0, &pes(&[0x80, 0xFF, 0xF0], 0),))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(0x100, true, 0, &pes(&[0x80, 0xFF, 0xF0], 0),))
+            .is_none()
+    );
 }
 
 #[test]
@@ -122,9 +126,11 @@ fn a_gap_at_fresh_pusi_discards_the_truncated_prior_pes() {
     let new_body = [0x80, 0xFF, 0xF0, 0x22];
     let mut assembler = PesAssembler::new(CAPTION_PID);
 
-    assert!(assembler
-        .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
+            .is_none()
+    );
     let completed = assembler
         .push(&ts_packet(CAPTION_PID, true, 2, &pes(&new_body, 180_000)))
         .expect("fresh PES completes");

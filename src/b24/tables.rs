@@ -24,8 +24,6 @@
 //! `libaribb24-rs` uses for EIT text. Rows 84+ are the ARIB additional
 //! symbols, which no standard encoding covers, so those are tabulated.
 
-#![allow(clippy::all)]
-
 use crate::model::Rgba;
 
 /// Alphanumeric set as halfwidth ASCII (MSZ replacement).

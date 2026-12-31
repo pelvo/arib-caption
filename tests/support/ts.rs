@@ -24,15 +24,12 @@ impl TsWriter {
     }
 
     fn next_counter(&mut self, pid: u16) -> u8 {
-        match self.counters.iter_mut().find(|(seen, _)| *seen == pid) {
-            Some(entry) => {
-                entry.1 = (entry.1 + 1) & 0x0F;
-                entry.1
-            }
-            None => {
-                self.counters.push((pid, 0));
-                0
-            }
+        if let Some(entry) = self.counters.iter_mut().find(|(seen, _)| *seen == pid) {
+            entry.1 = (entry.1 + 1) & 0x0F;
+            entry.1
+        } else {
+            self.counters.push((pid, 0));
+            0
         }
     }
 
@@ -56,9 +53,9 @@ impl TsWriter {
         } else {
             packet[3] = 0x30 | continuity_counter;
             let adaptation_length = TS_PACKET_SIZE - 5 - payload.len();
-            packet[4] = adaptation_length as u8;
+            packet[4] = u8::try_from(adaptation_length).expect("adaptation length fits in u8");
             if adaptation_length != 0 {
-                packet[5] = 0x00; // no adaptation flags set
+                packet[5] = 0x00;
             }
             5 + adaptation_length
         };
@@ -102,7 +99,7 @@ impl TsWriter {
     ///
     /// This does not go through the per-PID continuity-counter map: PID
     /// `0x1FFF` carries no elementary stream for a continuity count to track,
-    /// and ISO/IEC 13818-1 leaves a null packet's continuity_counter
+    /// and ISO/IEC 13818-1 leaves a null packet's `continuity_counter`
     /// unspecified, so every null packet here is byte-for-byte identical and
     /// carries `continuity_counter = 0`. `PesAssembler` and `ServiceScanner`
     /// both filter by PID before looking at a packet's contents, so this can
@@ -114,38 +111,34 @@ impl TsWriter {
         packet[0] = SYNC_BYTE;
         packet[1] = (NULL_PACKET_PID >> 8) as u8 & 0x1F;
         packet[2] = (NULL_PACKET_PID & 0xFF) as u8;
-        packet[3] = 0x10; // no adaptation field, payload present, cc = 0
+        packet[3] = 0x10;
         self.bytes.extend_from_slice(&packet);
     }
 }
 
-/// A private_stream_1 PES (0xBD) carrying a PTS — how the caption PID is sent.
+/// A `private_stream_1` PES (0xBD) carrying a PTS — how the caption PID is sent.
 pub fn caption_pes(payload: &[u8], pts_90k: u64) -> Vec<u8> {
     let mut bytes = vec![0x00, 0x00, 0x01, 0xBD];
-    // Three fixed header bytes, five of PTS, then the payload.
-    let packet_length = 3 + 5 + payload.len();
-    assert!(packet_length <= 0xFFFF, "PES_packet_length overflows");
-    bytes.push((packet_length >> 8) as u8);
-    bytes.push((packet_length & 0xFF) as u8);
-    bytes.push(0x80); // marker bits '10'
-    bytes.push(0x80); // PTS present, DTS absent
-    bytes.push(0x05); // PES_header_data_length
-    bytes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
-    bytes.push(((pts_90k >> 22) & 0xFF) as u8);
-    bytes.push((((pts_90k >> 15) & 0x7F) as u8) << 1 | 0x01);
-    bytes.push(((pts_90k >> 7) & 0xFF) as u8);
-    bytes.push(((pts_90k & 0x7F) as u8) << 1 | 0x01);
+    let packet_length = u16::try_from(3 + 5 + payload.len()).expect("PES_packet_length overflows");
+    bytes.extend_from_slice(&packet_length.to_be_bytes());
+    bytes.push(0x80);
+    bytes.push(0x80);
+    bytes.push(0x05);
+    bytes.push(0x21 | (u8::try_from((pts_90k >> 30) & 0x07).unwrap() << 1));
+    bytes.push(u8::try_from((pts_90k >> 22) & 0xFF).unwrap());
+    bytes.push((u8::try_from((pts_90k >> 15) & 0x7F).unwrap() << 1) | 0x01);
+    bytes.push(u8::try_from((pts_90k >> 7) & 0xFF).unwrap());
+    bytes.push((u8::try_from(pts_90k & 0x7F).unwrap() << 1) | 0x01);
     bytes.extend_from_slice(payload);
     bytes
 }
 
-/// A private_stream_2 PES (0xBF): no optional header, and therefore no PTS.
+/// A `private_stream_2` PES (0xBF): no optional header, and therefore no PTS.
 /// ARIB superimpose arrives this way, which is why it has no timing at all.
 pub fn superimpose_pes(payload: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0x00, 0x00, 0x01, 0xBF];
-    assert!(payload.len() <= 0xFFFF, "PES_packet_length overflows");
-    bytes.push((payload.len() >> 8) as u8);
-    bytes.push((payload.len() & 0xFF) as u8);
+    let packet_length = u16::try_from(payload.len()).expect("PES_packet_length overflows");
+    bytes.extend_from_slice(&packet_length.to_be_bytes());
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -154,7 +147,7 @@ pub fn superimpose_pes(payload: &[u8]) -> Vec<u8> {
 pub fn mpeg_crc32(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in bytes {
-        crc ^= (byte as u32) << 24;
+        crc ^= u32::from(byte) << 24;
         for _ in 0..8 {
             crc = if crc & 0x8000_0000 != 0 {
                 (crc << 1) ^ 0x04C1_1DB7
@@ -174,17 +167,16 @@ fn with_crc(mut section: Vec<u8>) -> Vec<u8> {
 
 /// A one-program PAT.
 pub fn pat_section(program_number: u16, pmt_pid: u16) -> Vec<u8> {
-    // 5 bytes of table-specific header + one 4-byte entry + 4 bytes of CRC.
     let section_length: u16 = 13;
     with_crc(vec![
         0x00,
         0xB0 | ((section_length >> 8) as u8 & 0x0F),
         (section_length & 0xFF) as u8,
         0x00,
-        0x01, // transport_stream_id
-        0xC1, // version 0, current
-        0x00, // section_number
-        0x00, // last_section_number
+        0x01,
+        0xC1,
+        0x00,
+        0x00,
         (program_number >> 8) as u8,
         (program_number & 0xFF) as u8,
         0xE0 | ((pmt_pid >> 8) as u8 & 0x1F),
@@ -192,7 +184,7 @@ pub fn pat_section(program_number: u16, pmt_pid: u16) -> Vec<u8> {
     ])
 }
 
-/// One elementary stream in the PMT, with its stream_identifier_descriptor.
+/// One elementary stream in the PMT, with its `stream_identifier_descriptor`.
 #[derive(Clone, Copy, Debug)]
 pub struct ElementaryStream {
     pub stream_type: u8,
@@ -218,8 +210,8 @@ pub fn pmt_section(
             (2..=257).contains(&program_info_filler),
             "a descriptor is 2..=257 bytes"
         );
-        program_info.push(0xC1); // user-private descriptor tag
-        program_info.push((program_info_filler - 2) as u8);
+        program_info.push(0xC1);
+        program_info.push(u8::try_from(program_info_filler - 2).unwrap());
         program_info.resize(program_info_filler, 0x00);
     }
 
@@ -229,14 +221,16 @@ pub fn pmt_section(
         elementary.push(0xE0 | ((stream.pid >> 8) as u8 & 0x1F));
         elementary.push((stream.pid & 0xFF) as u8);
         elementary.push(0xF0);
-        elementary.push(0x03); // ES_info_length
-        elementary.push(0x52); // stream_identifier_descriptor
+        elementary.push(0x03);
+        elementary.push(0x52);
         elementary.push(0x01);
         elementary.push(stream.component_tag);
     }
 
-    let section_length = 5 + 2 + 2 + program_info.len() + elementary.len() + 4;
+    let section_length = u16::try_from(5 + 2 + 2 + program_info.len() + elementary.len() + 4)
+        .expect("section_length fits in u16");
     assert!(section_length <= 0x03FD, "section_length overflows");
+    let program_info_len = u16::try_from(program_info.len()).expect("program_info fits in u16");
     let mut section = vec![
         0x02,
         0xB0 | ((section_length >> 8) as u8 & 0x0F),
@@ -248,8 +242,8 @@ pub fn pmt_section(
         0x00,
         0xE0 | ((pcr_pid >> 8) as u8 & 0x1F),
         (pcr_pid & 0xFF) as u8,
-        0xF0 | ((program_info.len() >> 8) as u8 & 0x0F),
-        (program_info.len() & 0xFF) as u8,
+        0xF0 | ((program_info_len >> 8) as u8 & 0x0F),
+        (program_info_len & 0xFF) as u8,
     ];
     section.extend_from_slice(&program_info);
     section.extend_from_slice(&elementary);

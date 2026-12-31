@@ -24,13 +24,11 @@
 //!   one part of a caption that is genuinely a bitmap; anything else would be a
 //!   rendering decision made here. The unpacking rule is
 //!   [`Drcs::level`](crate::model::Drcs::level).
-//!
-//! There is no serde here for the same reason there is no serde anywhere in this
-//! crate: the output is a handful of shapes that are written once and read by
-//! something in another language, and a derive would not make either end
-//! simpler.
 
 use std::fmt::Write as _;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 use crate::model::{Caption, CaptionChar, CaptionRegion, CharBody, Drcs, Rgba, WritingMode};
 
@@ -47,6 +45,7 @@ use crate::model::{Caption, CaptionChar, CaptionRegion, CharBody, Drcs, Rgba, Wr
 ///
 /// A region without `writing_mode` is horizontal-tb. Vertical regions carry
 /// `"writing_mode":"vertical-rl"` explicitly.
+#[must_use]
 pub fn caption(caption: &Caption) -> String {
     let mut out = String::with_capacity(1024);
     out.push('{');
@@ -63,12 +62,8 @@ pub fn caption(caption: &Caption) -> String {
         write_region(&mut out, region);
     }
     out.push(']');
-    // Keyed by the code a `{"drcs":N}` cell names. Absent when the caption used
-    // none, which is the common case.
     if !caption.drcs.is_empty() {
         out.push_str(r#","drcs":{"#);
-        // Sorted, so the same caption always serialises the same way — a
-        // HashMap's order is not a fact about the broadcast.
         let mut codes: Vec<&u32> = caption.drcs.keys().collect();
         codes.sort_unstable();
         for (i, code) in codes.iter().enumerate() {
@@ -93,9 +88,6 @@ fn write_region(out: &mut String, region: &CaptionRegion) {
     if region.writing_mode == WritingMode::VerticalRl {
         out.push_str(r#","writing_mode":"vertical-rl""#);
     }
-    // Ruby (furigana) rides above the line it annotates at half size. Absent
-    // means an ordinary region; a text renderer drops these and a pixel
-    // renderer draws them where they were sent.
     if region.is_ruby {
         out.push_str(r#","is_ruby":true"#);
     }
@@ -112,14 +104,11 @@ fn write_region(out: &mut String, region: &CaptionRegion) {
 fn write_char(out: &mut String, ch: &CaptionChar) {
     out.push('{');
     match &ch.body {
-        // A DRCS glyph a replacement table resolved is text like any other:
-        // once the character is known, a font draws it better than a 36×36
-        // stencil does.
         CharBody::Text { text, .. } | CharBody::DrcsReplaced { text, .. } => {
-            let _ = write!(out, r#""text":"{}""#, escape(text));
+            out.push_str(r#""text":""#);
+            write_escaped(out, text);
+            out.push('"');
         }
-        // Not text at all: the glyph is in the caption's `drcs` map under this
-        // code, and a renderer that cannot draw a bitmap shows 〓.
         CharBody::Drcs { code } => {
             let _ = write!(out, r#""drcs":{code}"#);
         }
@@ -129,9 +118,6 @@ fn write_char(out: &mut String, ch: &CaptionChar) {
         r#","x":{},"y":{},"char_width":{},"char_height":{}"#,
         ch.x, ch.y, ch.char_width, ch.char_height
     );
-    // The pen advances by the cell *plus* the spacing, so a reader that leaves
-    // these out lays the line out on the wrong pitch. Zero is common enough to
-    // be worth omitting.
     if ch.char_horizontal_spacing != 0 {
         let _ = write!(
             out,
@@ -146,33 +132,26 @@ fn write_char(out: &mut String, ch: &CaptionChar) {
             ch.char_vertical_spacing
         );
     }
-    // MSZ — half width, full height — is how a Japanese caption fits ~34
-    // characters on a line, so the horizontal one is present more often than
-    // not. Missing means 1.
-    if ch.char_horizontal_scale != 1.0 {
-        let _ = write!(
-            out,
-            r#","char_horizontal_scale":{}"#,
-            num(ch.char_horizontal_scale)
-        );
+    if ch.char_horizontal_scale.to_bits() != 1.0_f32.to_bits() {
+        out.push_str(r#","char_horizontal_scale":"#);
+        write_num(out, ch.char_horizontal_scale);
     }
-    if ch.char_vertical_scale != 1.0 {
-        let _ = write!(
-            out,
-            r#","char_vertical_scale":{}"#,
-            num(ch.char_vertical_scale)
-        );
+    if ch.char_vertical_scale.to_bits() != 1.0_f32.to_bits() {
+        out.push_str(r#","char_vertical_scale":"#);
+        write_num(out, ch.char_vertical_scale);
     }
-    let _ = write!(out, r#","text_color":"{}""#, colour(ch.text_color));
-    // ARIB fills the whole cell behind the text, which is what makes a caption
-    // readable over the picture — but a transparent background is what a
-    // caption over a black band uses, and there is no shape to draw for it.
+    out.push_str(r#","text_color":""#);
+    write_colour(out, ch.text_color);
+    out.push('"');
     if !ch.back_color.is_transparent() {
-        let _ = write!(out, r#","back_color":"{}""#, colour(ch.back_color));
+        out.push_str(r#","back_color":""#);
+        write_colour(out, ch.back_color);
+        out.push('"');
     }
-    // Only meaningful with `style.stroke`, and only sent with it.
     if ch.style.stroke && !ch.stroke_color.is_transparent() {
-        let _ = write!(out, r#","stroke_color":"{}""#, colour(ch.stroke_color));
+        out.push_str(r#","stroke_color":""#);
+        write_colour(out, ch.stroke_color);
+        out.push('"');
     }
     if !ch.style.is_default() {
         out.push_str(r#","style":{"#);
@@ -195,8 +174,6 @@ fn write_char(out: &mut String, ch: &CaptionChar) {
     out.push('}');
 }
 
-/// Only the flags that are set, comma-separated — `{"bold":true}` rather than
-/// four fields of which three say nothing.
 struct Flags(bool);
 
 impl Flags {
@@ -216,80 +193,48 @@ impl Flags {
     }
 }
 
-/// A DRCS glyph: its dimensions and its bitmap, packed as transmitted.
-///
-/// `depth_bits` per pixel, most-significant-bit first, row-major, no padding
-/// between rows — the same bytes the MD5 is taken over, so a consumer holding a
-/// replacement table can key into it without unpacking anything.
 fn write_drcs(out: &mut String, glyph: &Drcs) {
     let _ = write!(
         out,
-        r#"{{"width":{},"height":{},"depth":{},"depth_bits":{},"md5":"{}","pixels":"{}""#,
-        glyph.width,
-        glyph.height,
-        glyph.depth,
-        glyph.depth_bits,
-        glyph.md5,
-        base64(&glyph.pixels),
+        r#"{{"width":{},"height":{},"depth":{},"depth_bits":{},"md5":""#,
+        glyph.width, glyph.height, glyph.depth, glyph.depth_bits,
     );
+    write_escaped(out, &glyph.md5);
+    out.push_str(r#"","pixels":""#);
+    STANDARD.encode_string(&glyph.pixels, out);
+    out.push('"');
     if let Some(alternative) = glyph.alternative {
-        let _ = write!(
-            out,
-            r#","alternative":"{}""#,
-            escape(&alternative.to_string())
-        );
+        out.push_str(r#","alternative":""#);
+        let mut encoded = [0u8; 4];
+        write_escaped(out, alternative.encode_utf8(&mut encoded));
+        out.push('"');
     }
     out.push('}');
 }
 
-/// `#RRGGBBAA` — the CSS form, since that is what reads it. Straight alpha, as
-/// [`Rgba`] carries it: `FF` is opaque.
-fn colour(c: Rgba) -> String {
-    format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a)
+fn write_colour(out: &mut String, c: Rgba) {
+    let _ = write!(out, "#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a);
 }
 
-/// A number with no more precision than it needs — `0.5`, not `0.50000`.
-fn num(v: f32) -> String {
+fn write_num(out: &mut String, v: f32) {
+    if !v.is_finite() {
+        out.push('0');
+        return;
+    }
     let rounded = (v * 1000.0).round() / 1000.0;
+    if !rounded.is_finite() {
+        out.push('0');
+        return;
+    }
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
     if rounded.fract() == 0.0 {
-        format!("{}", rounded as i64)
+        let _ = write!(out, "{rounded:.0}");
     } else {
-        format!("{rounded}")
+        let _ = write!(out, "{rounded}");
     }
 }
 
-/// Standard base64, padded. Small enough to write out rather than take a
-/// dependency for — the crate's whole point is that it has almost none.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b1 = chunk[0] as u32;
-        let b2 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b3 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b1 << 16) | (b2 << 8) | b3;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// A JSON string body: what the grammar requires escaped, and nothing else.
-///
-/// Public because the `cues` command wraps these objects in a line of its own
-/// and needs the same rules for the fields it writes itself.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
+fn write_escaped(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -303,13 +248,23 @@ pub fn escape(text: &str) -> String {
             c => out.push(c),
         }
     }
+}
+
+/// A JSON string body: what the grammar requires escaped, and nothing else.
+///
+/// Public because the `cues` command wraps these objects in a line of its own
+/// and needs the same rules for the fields it writes itself.
+#[must_use]
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    write_escaped(&mut out, text);
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CharStyle, Enclosure, WritingMode};
+    use crate::model::{CharStyle, Enclosure};
 
     fn cell(x: i32, y: i32, text: &str) -> CaptionChar {
         CaptionChar {
@@ -334,7 +289,7 @@ mod tests {
     }
 
     fn caption_of(chars: Vec<CaptionChar>) -> Caption {
-        let width = chars.iter().map(|c| c.section_width()).sum();
+        let width = chars.iter().map(CaptionChar::section_width).sum();
         let (x, y) = (chars[0].x, chars[0].y);
         let height = chars[0].section_height();
         Caption {
@@ -369,8 +324,6 @@ mod tests {
         assert!(json.contains(r##""back_color":"#000000CC""##), "{json}");
     }
 
-    /// Almost every cell is plain, and saying so four times a cell is most of
-    /// the document. What is missing is what [`Caption::default`] says.
     #[test]
     fn the_defaults_are_left_out() {
         let json = caption(&caption_of(vec![cell(190, 404, "あ")]));
@@ -423,8 +376,6 @@ mod tests {
         );
     }
 
-    /// A stroke colour with the flag off would have a reader draw an outline
-    /// the broadcast did not ask for.
     #[test]
     fn a_stroke_colour_without_the_flag_is_not_sent() {
         let mut ch = cell(190, 404, "あ");
@@ -449,8 +400,6 @@ mod tests {
         assert!(json.contains(r#""is_ruby":true"#), "{json}");
     }
 
-    /// The one thing in a caption that is genuinely a bitmap goes out as one,
-    /// packed exactly as transmitted so the MD5 still keys a replacement table.
     #[test]
     fn a_drcs_glyph_goes_out_packed_and_base64() {
         let mut ch = cell(190, 404, "");
@@ -463,9 +412,8 @@ mod tests {
                 height: 4,
                 depth: 2,
                 depth_bits: 1,
-                // 1111 0110 0110 0110
                 pixels: vec![0xF6, 0x66],
-                md5: "abc".into(),
+                md5: "abc\"\\".into(),
                 alternative: None,
             },
         );
@@ -476,19 +424,31 @@ mod tests {
         );
         assert!(
             json.contains(
-                r#""65":{"width":4,"height":4,"depth":2,"depth_bits":1,"md5":"abc","pixels":"9mY=""#
+                r#""65":{"width":4,"height":4,"depth":2,"depth_bits":1,"md5":"abc\"\\","pixels":"9mY=""#
             ),
             "{json}"
         );
     }
 
     #[test]
+    fn non_finite_scales_serialize_as_valid_json_numbers() {
+        let mut ch = cell(190, 404, "あ");
+        ch.char_horizontal_scale = f32::NAN;
+        ch.char_vertical_scale = f32::INFINITY;
+        let json = caption(&caption_of(vec![ch]));
+        assert!(json.contains(r#""char_horizontal_scale":0"#), "{json}");
+        assert!(json.contains(r#""char_vertical_scale":0"#), "{json}");
+        assert!(!json.contains("NaN"), "{json}");
+        assert!(!json.contains("inf"), "{json}");
+    }
+
+    #[test]
     fn base64_pads_every_tail_length() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(STANDARD.encode(b""), "");
+        assert_eq!(STANDARD.encode(b"f"), "Zg==");
+        assert_eq!(STANDARD.encode(b"fo"), "Zm8=");
+        assert_eq!(STANDARD.encode(b"foo"), "Zm9v");
+        assert_eq!(STANDARD.encode(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

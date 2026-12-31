@@ -4,32 +4,52 @@
 /// A character repertoire that can be designated into G0..G3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphicSet {
+    /// Two-byte JIS X 0208 kanji plus ARIB additional symbols.
     Kanji,
+    /// One-byte alphanumeric repertoire.
     Alphanumeric,
+    /// One-byte SBTVD Latin extension repertoire.
     LatinExtension,
+    /// One-byte SBTVD Latin special repertoire.
     LatinSpecial,
+    /// One-byte hiragana repertoire.
     Hiragana,
+    /// One-byte katakana repertoire.
     Katakana,
+    /// One-byte mosaic A block graphics.
     MosaicA,
+    /// One-byte mosaic B block graphics.
     MosaicB,
+    /// One-byte mosaic C block graphics.
     MosaicC,
+    /// One-byte mosaic D block graphics.
     MosaicD,
+    /// One-byte proportional alphanumeric repertoire.
     ProportionalAlphanumeric,
+    /// One-byte proportional hiragana repertoire.
     ProportionalHiragana,
+    /// One-byte proportional katakana repertoire.
     ProportionalKatakana,
+    /// One-byte JIS X 0201 katakana repertoire.
     JisX0201Katakana,
+    /// Two-byte JIS X 0213 plane 1 kanji repertoire.
     JisX0213Kanji1,
+    /// Two-byte JIS X 0213 plane 2 kanji repertoire.
     JisX0213Kanji2,
+    /// Two-byte ARIB additional symbols repertoire.
     AdditionalSymbols,
-    /// DRCS set 0..15. Set 0 is two-byte, the rest are one-byte.
+    /// DRCS set `0..=15`. Set `0` is two-byte, the rest are one-byte.
     Drcs(u8),
+    /// One-byte macro repertoire.
     Macro,
 }
 
 /// A designated set together with how many bytes one of its characters takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Codeset {
+    /// Repertoire designated in this G-set slot.
     pub set: GraphicSet,
+    /// Encoded byte width per character (`1` or `2`).
     pub bytes: u8,
 }
 
@@ -39,19 +59,28 @@ impl Codeset {
     }
 }
 
+/// Two-byte kanji codeset (`0x42`).
 pub const KANJI: Codeset = Codeset::new(GraphicSet::Kanji, 2);
+/// One-byte alphanumeric codeset (`0x4A`).
 pub const ALPHANUMERIC: Codeset = Codeset::new(GraphicSet::Alphanumeric, 1);
+/// One-byte hiragana codeset (`0x30`).
 pub const HIRAGANA: Codeset = Codeset::new(GraphicSet::Hiragana, 1);
+/// One-byte katakana codeset (`0x31`).
 pub const KATAKANA: Codeset = Codeset::new(GraphicSet::Katakana, 1);
+/// One-byte SBTVD Latin extension codeset (`0x4B`).
 pub const LATIN_EXTENSION: Codeset = Codeset::new(GraphicSet::LatinExtension, 1);
+/// One-byte SBTVD Latin special codeset (`0x4C`).
 pub const LATIN_SPECIAL: Codeset = Codeset::new(GraphicSet::LatinSpecial, 1);
+/// One-byte macro codeset (`0x70`).
 pub const MACRO: Codeset = Codeset::new(GraphicSet::Macro, 1);
 /// DRCS-0 is the two-byte set; DRCS-1..15 are one byte each.
 pub const DRCS_0: Codeset = Codeset::new(GraphicSet::Drcs(0), 2);
+/// One-byte DRCS-1 codeset (`0x41`).
 pub const DRCS_1: Codeset = Codeset::new(GraphicSet::Drcs(1), 1);
 
 /// Graphic set for an escape sequence's final byte, e.g. `ESC 0x24 0x42` → kanji.
-pub fn g_set_by_final(f: u8) -> Option<Codeset> {
+#[must_use]
+pub const fn g_set_by_final(f: u8) -> Option<Codeset> {
     Some(match f {
         0x42 => KANJI,
         0x4a => ALPHANUMERIC,
@@ -75,7 +104,8 @@ pub fn g_set_by_final(f: u8) -> Option<Codeset> {
 }
 
 /// Graphic set for a DRCS designation's final byte (`ESC 0x28 0x20 F`).
-pub fn drcs_set_by_final(f: u8) -> Option<Codeset> {
+#[must_use]
+pub const fn drcs_set_by_final(f: u8) -> Option<Codeset> {
     match f {
         0x40 => Some(DRCS_0),
         0x41..=0x4f => Some(Codeset::new(GraphicSet::Drcs(f - 0x40), 1)),

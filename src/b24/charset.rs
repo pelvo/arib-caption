@@ -14,7 +14,9 @@ use super::tables;
 /// symbol has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
+    /// Decoded UTF-8 character text.
     pub text: String,
+    /// Optional Private Use Area alias for ARIB additional symbols.
     pub pua: Option<char>,
 }
 
@@ -28,24 +30,22 @@ pub struct SizeContext {
     /// True under MSZ (half width, full height), which is where a fullwidth
     /// glyph would look wrong in a text rendering.
     pub is_msz: bool,
+    /// Replace fullwidth ASCII with halfwidth ASCII under MSZ.
     pub replace_msz_ascii: bool,
+    /// Replace fullwidth Japanese punctuation and kana with halfwidth forms under MSZ.
     pub replace_msz_japanese: bool,
 }
 
 impl SizeContext {
-    fn ascii(&self) -> bool {
+    fn ascii(self) -> bool {
         self.is_msz && self.replace_msz_ascii
     }
 
-    fn japanese(&self) -> bool {
+    fn japanese(self) -> bool {
         self.is_msz && self.replace_msz_japanese
     }
 }
 
-/// An undefined slot. Upstream's tables spell one of these two ways — a zero,
-/// or U+FFFD — and both mean the same thing: nothing is mapped here. GETA is
-/// what goes on screen instead, since a replacement character reads as a
-/// decoding failure when the truth is that the standard leaves the slot empty.
 fn mapped(cp: u32) -> Option<char> {
     if cp == 0 || cp == 0xfffd {
         return None;
@@ -61,22 +61,21 @@ fn from_table(table: &[u32], index: usize) -> Resolved {
     }
 }
 
-/// Resolve a one-byte set's character. `code` is the 0x21..0x7E byte.
+/// Resolve a one-byte set's character. `code` is the `0x21..=0x7E` byte.
+#[must_use]
 pub fn resolve_single(set: GraphicSet, code: u8, size: SizeContext) -> Option<Resolved> {
-    let index = (code - 0x21) as usize;
+    let index = usize::from(code.checked_sub(0x21)?);
     Some(match set {
         GraphicSet::Hiragana | GraphicSet::ProportionalHiragana => {
-            // 0x79.. are the punctuation shared with katakana, which have real
-            // halfwidth forms.
             if code >= 0x79 && size.japanese() {
-                from_table(&tables::KANA_SYMBOLS_HALFWIDTH, (code - 0x79) as usize)
+                from_table(&tables::KANA_SYMBOLS_HALFWIDTH, usize::from(code - 0x79))
             } else {
                 from_table(&tables::HIRAGANA, index)
             }
         }
         GraphicSet::Katakana | GraphicSet::ProportionalKatakana => {
             if code >= 0x79 && size.japanese() {
-                from_table(&tables::KANA_SYMBOLS_HALFWIDTH, (code - 0x79) as usize)
+                from_table(&tables::KANA_SYMBOLS_HALFWIDTH, usize::from(code - 0x79))
             } else {
                 from_table(&tables::KATAKANA, index)
             }
@@ -97,15 +96,21 @@ pub fn resolve_single(set: GraphicSet, code: u8, size: SizeContext) -> Option<Re
         }
         GraphicSet::LatinExtension => from_table(&tables::LATIN_EXTENSION, index),
         GraphicSet::LatinSpecial => from_table(&tables::LATIN_SPECIAL, index),
-        // Mosaic sets are block graphics for data broadcasting; captions do not
-        // use them and there is nothing sensible to put in a text stream.
         _ => return None,
     })
 }
 
-/// Resolve a two-byte set's character from its (ku, ten) pair, both 0-based.
+/// Resolve a two-byte set's character from its `(ku, ten)` pair, both 0-based.
+#[must_use]
 pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> Resolved {
     const GAIJI_BEGIN_KU: u32 = 84;
+
+    if ku >= 94 || ten >= 94 {
+        return Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+    }
 
     match set {
         GraphicSet::JisX0213Kanji2 => euc_jp_plane2(ku, ten),
@@ -113,23 +118,18 @@ pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> 
             if ku >= GAIJI_BEGIN_KU {
                 return additional_symbol(ku - GAIJI_BEGIN_KU, ten);
             }
-            // Rows 1-2 are punctuation and fullwidth forms; under MSZ those get
-            // halfwidth substitutes so a text rendering is not full of
-            // double-width commas.
             if ku < 2 && size.japanese() {
                 return from_table(&tables::KANJI_SYMBOLS_HALFWIDTH, (ku * 94 + ten) as usize);
             }
             let mut resolved = euc_jp_plane1(ku, ten);
-            if size.ascii() {
-                if let Some(c) = resolved.text.chars().next() {
-                    let cp = c as u32;
-                    // Ideographic space and fullwidth ASCII have exact
-                    // halfwidth counterparts a fixed offset away.
-                    if cp == 0x3000 || (0xff01..=0xff5e).contains(&cp) {
-                        if let Some(half) = char::from_u32((cp & 0xff) + 0x20) {
-                            resolved.text = half.into();
-                        }
-                    }
+            if size.ascii()
+                && let Some(c) = resolved.text.chars().next()
+            {
+                let cp = c as u32;
+                if (cp == 0x3000 || (0xff01..=0xff5e).contains(&cp))
+                    && let Some(half) = char::from_u32((cp & 0xff) + 0x20)
+                {
+                    resolved.text = half.into();
                 }
             }
             resolved
@@ -151,8 +151,6 @@ fn additional_symbol(row: u32, ten: u32) -> Resolved {
         .get(index)
         .copied()
         .unwrap_or(0);
-    // A PUA code equal to the character itself, or outside the BMP private
-    // area, carries no extra information.
     let pua = if pua == ucs || !(0xe000..=0xf8ff).contains(&pua) {
         None
     } else {
@@ -164,16 +162,30 @@ fn additional_symbol(row: u32, ten: u32) -> Resolved {
     }
 }
 
-/// JIS plane 1 (ku, ten) through EUC-JP's two-byte form.
 fn euc_jp_plane1(ku: u32, ten: u32) -> Resolved {
-    let bytes = [(ku + 0xa1) as u8, (ten + 0xa1) as u8];
-    decode_euc_jp(&bytes)
+    let (Some(ku_byte), Some(ten_byte)) = (
+        ku.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+        ten.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+    ) else {
+        return Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+    };
+    decode_euc_jp(&[ku_byte, ten_byte])
 }
 
-/// JIS plane 2 (ku, ten) through EUC-JP's three-byte form (SS3 prefix).
 fn euc_jp_plane2(ku: u32, ten: u32) -> Resolved {
-    let bytes = [0x8f, (ku + 0xa1) as u8, (ten + 0xa1) as u8];
-    decode_euc_jp(&bytes)
+    let (Some(ku_byte), Some(ten_byte)) = (
+        ku.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+        ten.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+    ) else {
+        return Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+    };
+    decode_euc_jp(&[0x8f, ku_byte, ten_byte])
 }
 
 fn decode_euc_jp(bytes: &[u8]) -> Resolved {
@@ -209,16 +221,13 @@ mod tests {
 
     #[test]
     fn kanji_comes_out_of_euc_jp() {
-        // ku 15, ten 1 (0-based 14/0) is 亜 — row 16 column 1 of JIS X 0208.
         let r = resolve_double(GraphicSet::Kanji, 15, 0, NORMAL);
         assert_eq!(r.text, "亜");
-        // ku 3 (0-based) row 4 is hiragana in the kanji plane: あ.
         assert_eq!(resolve_double(GraphicSet::Kanji, 3, 0, NORMAL).text, "ぁ");
     }
 
     #[test]
     fn additional_symbols_carry_a_pua_alias() {
-        // Kanji row 90 column 54 (1-based) is 🈑, mapped into the PUA as well.
         let r = resolve_double(GraphicSet::AdditionalSymbols, 89, 53, NORMAL);
         assert_eq!(r.text.chars().next().unwrap() as u32, 0x1f211);
         assert!(r.pua.is_some(), "expected a PUA alias");
@@ -232,7 +241,6 @@ mod tests {
                 .text,
             "あ"
         );
-        // Alphanumeric is fullwidth by default, halfwidth under MSZ.
         assert_eq!(
             resolve_single(GraphicSet::Alphanumeric, 0x41, NORMAL)
                 .unwrap()
@@ -249,12 +257,28 @@ mod tests {
 
     #[test]
     fn unmapped_slots_are_geta_not_panics() {
-        // Mosaic sets have no text form at all.
         assert!(resolve_single(GraphicSet::MosaicA, 0x21, NORMAL).is_none());
-        // A ten beyond the row is out of every table.
         assert_eq!(
             resolve_double(GraphicSet::AdditionalSymbols, 93, 93, NORMAL).text,
             GETA.to_string()
         );
+    }
+
+    #[test]
+    fn out_of_range_ku_or_ten_resolves_to_geta() {
+        let geta = Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+        for (set, ku, ten) in [
+            (GraphicSet::Kanji, 94, 0),
+            (GraphicSet::Kanji, 0, 94),
+            (GraphicSet::Kanji, 256 + 15, 0),
+            (GraphicSet::JisX0213Kanji2, 256 + 15, 0),
+            (GraphicSet::Kanji, u32::MAX, u32::MAX),
+            (GraphicSet::AdditionalSymbols, 94, 0),
+        ] {
+            assert_eq!(resolve_double(set, ku, ten, NORMAL), geta);
+        }
     }
 }
