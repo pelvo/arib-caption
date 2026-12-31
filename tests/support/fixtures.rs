@@ -34,12 +34,17 @@ pub const DRCS_GLYPH_MD5: &str = "c01f2da36bc6d70445b836a6e41dccff";
 /// DRCS-1, code 0x21.
 pub const DRCS_CHARACTER_CODE: u16 = 0x4121;
 
+/// Trailing ARIB additional symbol appended to a synthetic caption line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineSuffix {
+    /// Append the ARIB continuation arrow ➡.
+    Arrow,
+    /// Append ⁉.
+    Interrobang,
+}
+
 /// One statement of the synthetic caption stream.
 #[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "test fixture descriptor carries independent synthetic line flags"
-)]
 pub struct Line {
     /// APS line parameter for the text.
     pub row: u8,
@@ -47,10 +52,8 @@ pub struct Line {
     pub column: u8,
     /// Kanji-plane text, ruby excluded.
     pub text: &'static str,
-    /// Append the ARIB continuation arrow ➡.
-    pub arrow: bool,
-    /// Append ⁉.
-    pub interrobang: bool,
+    /// Optional trailing ARIB additional symbol.
+    pub suffix: Option<LineSuffix>,
     /// Write the text under MSZ (half width, full height).
     pub half_width: bool,
     /// Ruby placed at half size on the row above the text.
@@ -75,8 +78,7 @@ const fn line(row: u8, column: u8, text: &'static str) -> Line {
         row,
         column,
         text,
-        arrow: false,
-        interrobang: false,
+        suffix: None,
         half_width: false,
         ruby: None,
         wait_100ms: None,
@@ -90,8 +92,7 @@ const fn arrow_line(row: u8, column: u8, text: &'static str) -> Line {
         row,
         column,
         text,
-        arrow: true,
-        interrobang: false,
+        suffix: Some(LineSuffix::Arrow),
         half_width: false,
         ruby: None,
         wait_100ms: None,
@@ -105,8 +106,7 @@ const fn symbol_line(row: u8, column: u8, text: &'static str) -> Line {
         row,
         column,
         text,
-        arrow: false,
-        interrobang: true,
+        suffix: Some(LineSuffix::Interrobang),
         half_width: false,
         ruby: None,
         wait_100ms: None,
@@ -120,8 +120,7 @@ const fn half_width_line(row: u8, column: u8, text: &'static str) -> Line {
         row,
         column,
         text,
-        arrow: false,
-        interrobang: false,
+        suffix: None,
         half_width: true,
         ruby: None,
         wait_100ms: None,
@@ -135,8 +134,7 @@ const fn ruby_line(row: u8, column: u8, text: &'static str, ruby: &'static str) 
         row,
         column,
         text,
-        arrow: false,
-        interrobang: false,
+        suffix: None,
         half_width: false,
         ruby: Some(ruby),
         wait_100ms: None,
@@ -150,8 +148,7 @@ const fn timed_line(row: u8, column: u8, text: &'static str, wait_100ms: u8) -> 
         row,
         column,
         text,
-        arrow: false,
-        interrobang: false,
+        suffix: None,
         half_width: false,
         ruby: None,
         wait_100ms: Some(wait_100ms),
@@ -173,8 +170,7 @@ const fn mixed_width_line(
         row,
         column,
         text,
-        arrow: false,
-        interrobang: false,
+        suffix: None,
         half_width: false,
         ruby: None,
         wait_100ms: None,
@@ -192,8 +188,7 @@ const fn color_line(row: u8, column: u8, text: &'static str) -> Line {
         row,
         column,
         text,
-        arrow: false,
-        interrobang: false,
+        suffix: None,
         half_width: false,
         ruby: None,
         wait_100ms: None,
@@ -280,11 +275,10 @@ pub fn statement_body(entry: &Line) -> Vec<u8> {
         body.extend_from_slice(&b24::kanji(suffix));
         body.push(b24::NSZ);
     }
-    if entry.arrow {
-        body.extend_from_slice(&b24::ARROW);
-    }
-    if entry.interrobang {
-        body.extend_from_slice(&b24::INTERROBANG);
+    match entry.suffix {
+        Some(LineSuffix::Arrow) => body.extend_from_slice(&b24::ARROW),
+        Some(LineSuffix::Interrobang) => body.extend_from_slice(&b24::INTERROBANG),
+        None => {}
     }
     if let Some(units) = entry.wait_100ms {
         body.extend_from_slice(&b24::wait(units));

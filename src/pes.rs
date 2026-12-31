@@ -98,9 +98,9 @@ pub struct Timecode {
     pub millis: u16,
 }
 
-fn bcd_nibble(nibble: u8) -> Result<u16, ParseError> {
+fn bcd_nibble(nibble: u8) -> Result<u8, ParseError> {
     if nibble <= 9 {
-        Ok(u16::from(nibble))
+        Ok(nibble)
     } else {
         Err(ParseError::InvalidTimecode)
     }
@@ -109,7 +109,7 @@ fn bcd_nibble(nibble: u8) -> Result<u16, ParseError> {
 fn bcd_pair(byte: u8) -> Result<u8, ParseError> {
     let high = bcd_nibble(byte >> 4)?;
     let low = bcd_nibble(byte & 0x0f)?;
-    Ok(u8::try_from(high * 10 + low).expect("two BCD digits fit in u8"))
+    Ok(high * 10 + low)
 }
 
 impl Timecode {
@@ -117,9 +117,9 @@ impl Timecode {
         let hour = bcd_pair(b[0])?;
         let minute = bcd_pair(b[1])?;
         let second = bcd_pair(b[2])?;
-        let ms_hundreds = bcd_nibble(b[3] >> 4)?;
-        let ms_tens = bcd_nibble(b[3] & 0x0f)?;
-        let ms_ones = bcd_nibble(b[4] >> 4)?;
+        let ms_hundreds = u16::from(bcd_nibble(b[3] >> 4)?);
+        let ms_tens = u16::from(bcd_nibble(b[3] & 0x0f)?);
+        let ms_ones = u16::from(bcd_nibble(b[4] >> 4)?);
         Ok(Timecode {
             hour,
             minute,

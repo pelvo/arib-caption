@@ -137,6 +137,31 @@ impl Default for Options {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharScale {
+    Half,
+    Normal,
+    Double,
+}
+
+impl CharScale {
+    const fn as_f32(self) -> f32 {
+        match self {
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+            Self::Double => 2.0,
+        }
+    }
+
+    const fn scale_dots(self, dots: i32) -> i32 {
+        match self {
+            Self::Half => dots.div_euclid(2),
+            Self::Normal => dots,
+            Self::Double => dots.saturating_mul(2),
+        }
+    }
+}
+
 /// Decodes one caption service.
 ///
 /// Feed it the PES payloads of a single PID in order. State persists between
@@ -165,8 +190,8 @@ pub struct Decoder {
     char_height: i32,
     char_h_spacing: i32,
     char_v_spacing: i32,
-    char_h_scale: f32,
-    char_v_scale: f32,
+    char_h_scale: CharScale,
+    char_v_scale: CharScale,
 
     pos_inited: bool,
     pos_x: i32,
@@ -213,8 +238,8 @@ impl Decoder {
             char_height: 36,
             char_h_spacing: 4,
             char_v_spacing: 24,
-            char_h_scale: 1.0,
-            char_v_scale: 1.0,
+            char_h_scale: CharScale::Normal,
+            char_v_scale: CharScale::Normal,
             pos_inited: false,
             pos_x: 0,
             pos_y: 0,
@@ -423,11 +448,11 @@ impl Decoder {
         self.pos_x = 0;
         self.pos_y = 0;
         if self.encoding == Encoding::Latin {
-            self.char_h_scale = 0.5;
-            self.char_v_scale = 1.0;
+            self.char_h_scale = CharScale::Half;
+            self.char_v_scale = CharScale::Normal;
         } else {
-            self.char_h_scale = 1.0;
-            self.char_v_scale = 1.0;
+            self.char_h_scale = CharScale::Normal;
+            self.char_v_scale = CharScale::Normal;
         }
         self.style = CharStyle::default();
         self.stroke_color = Rgba::TRANSPARENT;
@@ -634,27 +659,27 @@ impl Decoder {
                 }
             }
             c1::SSZ => {
-                self.char_h_scale = 0.5;
-                self.char_v_scale = 0.5;
+                self.char_h_scale = CharScale::Half;
+                self.char_v_scale = CharScale::Half;
                 1
             }
             c1::MSZ => {
-                self.char_h_scale = 0.5;
-                self.char_v_scale = 1.0;
+                self.char_h_scale = CharScale::Half;
+                self.char_v_scale = CharScale::Normal;
                 1
             }
             c1::NSZ => {
-                self.char_h_scale = 1.0;
-                self.char_v_scale = 1.0;
+                self.char_h_scale = CharScale::Normal;
+                self.char_v_scale = CharScale::Normal;
                 1
             }
             c1::SZX => {
                 match *data.get(1)? {
-                    0x41 => self.char_v_scale = 2.0,
-                    0x44 => self.char_h_scale = 2.0,
+                    0x41 => self.char_v_scale = CharScale::Double,
+                    0x44 => self.char_h_scale = CharScale::Double,
                     0x45 => {
-                        self.char_h_scale = 2.0;
-                        self.char_v_scale = 2.0;
+                        self.char_h_scale = CharScale::Double;
+                        self.char_v_scale = CharScale::Double;
                     }
                     _ => {}
                 }
@@ -1008,8 +1033,8 @@ impl Decoder {
             char_height: self.char_height,
             char_horizontal_spacing: self.char_h_spacing,
             char_vertical_spacing: self.char_v_spacing,
-            char_horizontal_scale: self.char_h_scale,
-            char_vertical_scale: self.char_v_scale,
+            char_horizontal_scale: self.char_h_scale.as_f32(),
+            char_vertical_scale: self.char_v_scale.as_f32(),
             text_color: self.text_color,
             back_color: self.back_color,
             stroke_color: if self.style.stroke {
@@ -1081,44 +1106,31 @@ impl Decoder {
         }
     }
 
-    #[expect(
-        clippy::float_cmp,
-        reason = "ARIB character scales are exact binary fractions (0.5, 1.0, 2.0)"
-    )]
     fn is_msz(&self) -> bool {
-        self.char_h_scale * 2.0 == self.char_v_scale
+        matches!(
+            (self.char_h_scale, self.char_v_scale),
+            (CharScale::Half, CharScale::Normal) | (CharScale::Normal, CharScale::Double)
+        )
     }
 
-    #[expect(
-        clippy::float_cmp,
-        reason = "ARIB character scales are exact binary fractions (0.5, 1.0, 2.0)"
-    )]
     fn is_ruby(&self) -> bool {
         if self.encoding != Encoding::JisB24 {
             return false;
         }
-        (self.char_h_scale == 0.5 && self.char_v_scale == 0.5)
+        (self.char_h_scale == CharScale::Half && self.char_v_scale == CharScale::Half)
             || (self.options.profile == Profile::A
                 && self.char_width == 18
                 && self.char_height == 18)
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
-    )]
     fn section_width(&self) -> i32 {
-        (((self.char_width + self.char_h_spacing) as f32) * self.char_h_scale).floor() as i32
+        self.char_h_scale
+            .scale_dots(self.char_width.saturating_add(self.char_h_spacing))
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
-    )]
     fn section_height(&self) -> i32 {
-        (((self.char_height + self.char_v_spacing) as f32) * self.char_v_scale).floor() as i32
+        self.char_v_scale
+            .scale_dots(self.char_height.saturating_add(self.char_v_spacing))
     }
 
     fn writing_mode(&self) -> WritingMode {

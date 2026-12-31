@@ -101,10 +101,6 @@ fn write_region(out: &mut String, region: &CaptionRegion) {
     out.push_str("]}");
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "ARIB character scales are exact binary fractions (0.5, 1.0, 2.0) and omitting 1.0 preserves wire parity"
-)]
 fn write_char(out: &mut String, ch: &CaptionChar) {
     out.push('{');
     match &ch.body {
@@ -136,11 +132,11 @@ fn write_char(out: &mut String, ch: &CaptionChar) {
             ch.char_vertical_spacing
         );
     }
-    if ch.char_horizontal_scale != 1.0 {
+    if ch.char_horizontal_scale.to_bits() != 1.0_f32.to_bits() {
         out.push_str(r#","char_horizontal_scale":"#);
         write_num(out, ch.char_horizontal_scale);
     }
-    if ch.char_vertical_scale != 1.0 {
+    if ch.char_vertical_scale.to_bits() != 1.0_f32.to_bits() {
         out.push_str(r#","char_vertical_scale":"#);
         write_num(out, ch.char_vertical_scale);
     }
@@ -220,10 +216,6 @@ fn write_colour(out: &mut String, c: Rgba) {
     let _ = write!(out, "#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a);
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "finite rounded values with zero fractional part saturate safely to i64"
-)]
 fn write_num(out: &mut String, v: f32) {
     if !v.is_finite() {
         out.push('0');
@@ -232,8 +224,11 @@ fn write_num(out: &mut String, v: f32) {
     let rounded = (v * 1000.0).round() / 1000.0;
     if !rounded.is_finite() {
         out.push('0');
-    } else if rounded.fract() == 0.0 {
-        let _ = write!(out, "{}", rounded as i64);
+        return;
+    }
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    if rounded.fract() == 0.0 {
+        let _ = write!(out, "{rounded:.0}");
     } else {
         let _ = write!(out, "{rounded}");
     }

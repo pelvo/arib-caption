@@ -155,7 +155,7 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
         "Style: Default,{},{},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
          0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n",
         options.font,
-        num(36.0 * options.font_size_ratio)
+        num(36.0 * f64::from(options.font_size_ratio))
     );
 
     out.push_str("[Events]\n");
@@ -263,7 +263,7 @@ fn write_text(
             out,
             "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an4\\pos({},{}){}{head}}}{body}",
             scale.x(first.x),
-            scale.yf(dots_f32(first.y) + dots_f32(first.section_height()) / 2.0),
+            scale.yf(f64::from(first.y) + f64::from(first.section_height()) / 2.0),
             Metrics::of(first, scale, ratio),
         );
     }
@@ -300,12 +300,12 @@ fn write_glyph(
     end: &str,
     scale: Scale,
 ) {
-    let cell_w = dots_f32(ch.char_width) * ch.char_horizontal_scale * scale.sx;
-    let cell_h = dots_f32(ch.char_height) * ch.char_vertical_scale * scale.sy;
-    let scale_x = num(100.0 * cell_w / u32_f32(glyph.width));
-    let scale_y = num(100.0 * cell_h / u32_f32(glyph.height));
+    let cell_w = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
+    let cell_h = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
+    let scale_x = num(100.0 * cell_w / f64::from(glyph.width));
+    let scale_y = num(100.0 * cell_h / f64::from(glyph.height));
     let x = scale.x(ch.x);
-    let y = scale.yf(dots_f32(ch.y) + (dots_f32(ch.section_height()) - cell_h / scale.sy) / 2.0);
+    let y = scale.yf(f64::from(ch.y) + (f64::from(ch.section_height()) - cell_h / scale.sy) / 2.0);
 
     let levels = glyph.depth.clamp(2, 256);
     for level in 1..levels {
@@ -437,29 +437,29 @@ fn appearance(ch: &CaptionChar, prev: Option<&CaptionChar>) -> String {
 /// back out by [`Options::font_size_ratio`] at the last moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Metrics {
-    em: f32,
-    ratio: f32,
-    fscx: f32,
-    fsp: f32,
+    em: f64,
+    ratio: f64,
+    fscx: f64,
+    fsp: f64,
 }
 
 impl Metrics {
     fn of(ch: &CaptionChar, scale: Scale, ratio: f32) -> Metrics {
-        let em = dots_f32(ch.char_height) * ch.char_vertical_scale * scale.sy;
-        let glyph_width = dots_f32(ch.char_width) * ch.char_horizontal_scale * scale.sx;
+        let em = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
+        let glyph_width = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
         let fscx = if em > 0.0 {
             100.0 * glyph_width / em
         } else {
             100.0
         };
         let fsp = if ch.char_width > 0 {
-            dots_f32(ch.char_horizontal_spacing) * em / dots_f32(ch.char_width)
+            f64::from(ch.char_horizontal_spacing) * em / f64::from(ch.char_width)
         } else {
             0.0
         };
         Metrics {
             em,
-            ratio,
+            ratio: f64::from(ratio),
             fscx,
             fsp,
         }
@@ -485,19 +485,19 @@ impl std::fmt::Display for Metrics {
 /// the plane with it, and one script can only declare one `PlayRes`.
 #[derive(Clone, Copy, Debug)]
 struct Scale {
-    sx: f32,
-    sy: f32,
+    sx: f64,
+    sy: f64,
 }
 
 impl Scale {
     fn to(plane: (i32, i32), caption: &Caption) -> Scale {
         let sx = if caption.plane_width > 0 {
-            dots_f32(plane.0) / dots_f32(caption.plane_width)
+            f64::from(plane.0) / f64::from(caption.plane_width)
         } else {
             1.0
         };
         let sy = if caption.plane_height > 0 {
-            dots_f32(plane.1) / dots_f32(caption.plane_height)
+            f64::from(plane.1) / f64::from(caption.plane_height)
         } else {
             1.0
         };
@@ -505,32 +505,16 @@ impl Scale {
     }
 
     fn x(self, v: i32) -> String {
-        num(dots_f32(v) * self.sx)
+        num(f64::from(v) * self.sx)
     }
 
     fn y(self, v: i32) -> String {
-        num(dots_f32(v) * self.sy)
+        num(f64::from(v) * self.sy)
     }
 
-    fn yf(self, v: f32) -> String {
+    fn yf(self, v: f64) -> String {
         num(v * self.sy)
     }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "caption plane dot coordinates fit within f32's 24-bit mantissa"
-)]
-fn dots_f32(value: i32) -> f32 {
-    value as f32
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "DRCS glyph dimensions fit within f32's 24-bit mantissa"
-)]
-fn u32_f32(value: u32) -> f32 {
-    value as f32
 }
 
 /// The plane every caption in the script is written against: the first one's.
@@ -587,19 +571,17 @@ fn timestamp(ms: i64) -> String {
     )
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "finite rounded values with zero fractional part saturate safely to i64"
-)]
-fn num(v: f32) -> String {
+fn num(v: f64) -> String {
     if !v.is_finite() {
         return "0".to_string();
     }
     let rounded = (v * 100.0).round() / 100.0;
     if !rounded.is_finite() {
-        "0".to_string()
-    } else if rounded.fract() == 0.0 {
-        format!("{}", rounded as i64)
+        return "0".to_string();
+    }
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    if rounded.fract() == 0.0 {
+        format!("{rounded:.0}")
     } else {
         format!("{rounded}")
     }
@@ -848,17 +830,13 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::unusual_byte_groupings,
-        reason = "literal is grouped by 2-bit DRCS pixel values rather than nibbles"
-    )]
     fn a_multi_level_glyph_becomes_one_drawing_per_level() {
         let mut glyph = stencil();
         glyph.depth = 4;
         glyph.depth_bits = 2;
         glyph.width = 2;
         glyph.height = 1;
-        glyph.pixels = vec![0b01_11_0000];
+        glyph.pixels = vec![0b01_11_00_00];
 
         let mut drcs = cell(120, 400, "");
         drcs.body = CharBody::Drcs { code: 0x41 };
@@ -911,8 +889,9 @@ mod tests {
 
     #[test]
     fn non_finite_numbers_render_as_zero() {
-        assert_eq!(num(f32::NAN), "0");
-        assert_eq!(num(f32::INFINITY), "0");
-        assert_eq!(num(f32::NEG_INFINITY), "0");
+        assert_eq!(num(f64::NAN), "0");
+        assert_eq!(num(f64::INFINITY), "0");
+        assert_eq!(num(f64::NEG_INFINITY), "0");
+        assert_eq!(num(-0.001), "0");
     }
 }

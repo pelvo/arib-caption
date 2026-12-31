@@ -105,6 +105,13 @@ pub fn resolve_single(set: GraphicSet, code: u8, size: SizeContext) -> Option<Re
 pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> Resolved {
     const GAIJI_BEGIN_KU: u32 = 84;
 
+    if ku >= 94 || ten >= 94 {
+        return Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+    }
+
     match set {
         GraphicSet::JisX0213Kanji2 => euc_jp_plane2(ku, ten),
         GraphicSet::Kanji | GraphicSet::JisX0213Kanji1 | GraphicSet::AdditionalSymbols => {
@@ -155,22 +162,30 @@ fn additional_symbol(row: u32, ten: u32) -> Resolved {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "JIS ku/ten indices are 0..94, so +0xa1 always fits in u8"
-)]
 fn euc_jp_plane1(ku: u32, ten: u32) -> Resolved {
-    let bytes = [(ku + 0xa1) as u8, (ten + 0xa1) as u8];
-    decode_euc_jp(&bytes)
+    let (Some(ku_byte), Some(ten_byte)) = (
+        ku.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+        ten.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+    ) else {
+        return Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+    };
+    decode_euc_jp(&[ku_byte, ten_byte])
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "JIS ku/ten indices are 0..94, so +0xa1 always fits in u8"
-)]
 fn euc_jp_plane2(ku: u32, ten: u32) -> Resolved {
-    let bytes = [0x8f, (ku + 0xa1) as u8, (ten + 0xa1) as u8];
-    decode_euc_jp(&bytes)
+    let (Some(ku_byte), Some(ten_byte)) = (
+        ku.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+        ten.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
+    ) else {
+        return Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+    };
+    decode_euc_jp(&[0x8f, ku_byte, ten_byte])
 }
 
 fn decode_euc_jp(bytes: &[u8]) -> Resolved {
@@ -247,5 +262,23 @@ mod tests {
             resolve_double(GraphicSet::AdditionalSymbols, 93, 93, NORMAL).text,
             GETA.to_string()
         );
+    }
+
+    #[test]
+    fn out_of_range_ku_or_ten_resolves_to_geta() {
+        let geta = Resolved {
+            text: GETA.into(),
+            pua: None,
+        };
+        for (set, ku, ten) in [
+            (GraphicSet::Kanji, 94, 0),
+            (GraphicSet::Kanji, 0, 94),
+            (GraphicSet::Kanji, 256 + 15, 0),
+            (GraphicSet::JisX0213Kanji2, 256 + 15, 0),
+            (GraphicSet::Kanji, u32::MAX, u32::MAX),
+            (GraphicSet::AdditionalSymbols, 94, 0),
+        ] {
+            assert_eq!(resolve_double(set, ku, ten, NORMAL), geta);
+        }
     }
 }

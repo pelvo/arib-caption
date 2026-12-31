@@ -175,12 +175,8 @@ impl Drcs {
     /// stencil. Deeper glyphs use the extra levels as coverage, which a
     /// renderer can draw as partial alpha.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ARIB DRCS coverage levels fit in a single byte"
-    )]
     pub fn level(&self, x: u32, y: u32) -> u8 {
-        if x >= self.width || y >= self.height || self.depth_bits == 0 {
+        if x >= self.width || y >= self.height || self.depth_bits == 0 || self.depth_bits > 8 {
             return 0;
         }
         let Some(bit) = y
@@ -190,7 +186,7 @@ impl Drcs {
         else {
             return 0;
         };
-        let mut value = 0u32;
+        let mut value = 0u8;
         for i in 0..self.depth_bits {
             let Some(at) = bit.checked_add(i) else {
                 return 0;
@@ -199,9 +195,9 @@ impl Drcs {
                 return 0;
             };
             let set = (byte >> (7 - (at % 8))) & 1;
-            value = (value << 1) | u32::from(set);
+            value = (value << 1) | set;
         }
-        value as u8
+        value
     }
 }
 
@@ -269,25 +265,25 @@ impl CaptionChar {
     /// Width of the cell including spacing and scaling — what advances the pen.
     #[must_use]
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
     )]
     pub fn section_width(&self) -> i32 {
-        (((self.char_width + self.char_horizontal_spacing) as f32) * self.char_horizontal_scale)
-            .floor() as i32
+        ((f64::from(self.char_width) + f64::from(self.char_horizontal_spacing))
+            * f64::from(self.char_horizontal_scale))
+        .floor() as i32
     }
 
     /// Height of the cell including spacing and scaling.
     #[must_use]
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
     )]
     pub fn section_height(&self) -> i32 {
-        (((self.char_height + self.char_vertical_spacing) as f32) * self.char_vertical_scale)
-            .floor() as i32
+        ((f64::from(self.char_height) + f64::from(self.char_vertical_spacing))
+            * f64::from(self.char_vertical_scale))
+        .floor() as i32
     }
 
     /// The text this cell contributes to a plain-text rendering, if any.
@@ -402,5 +398,38 @@ impl Default for Caption {
             plane_height: 540,
             builtin_sound: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drcs_level_rejects_depth_bits_outside_one_to_eight() {
+        let valid_eight_bit = Drcs {
+            width: 1,
+            height: 1,
+            depth: 256,
+            depth_bits: 8,
+            pixels: vec![0xab],
+            md5: String::new(),
+            alternative: None,
+        };
+        assert_eq!(valid_eight_bit.level(0, 0), 0xab);
+
+        let zero_bits = Drcs {
+            depth_bits: 0,
+            ..valid_eight_bit.clone()
+        };
+        assert_eq!(zero_bits.level(0, 0), 0);
+
+        let nine_bits = Drcs {
+            depth: 512,
+            depth_bits: 9,
+            pixels: vec![0xff, 0x80],
+            ..valid_eight_bit
+        };
+        assert_eq!(nine_bits.level(0, 0), 0);
     }
 }
