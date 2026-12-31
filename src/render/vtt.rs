@@ -1,9 +1,9 @@
-//! WebVTT: the text-and-timing renderer, for a subtitle track a browser can
+//! `WebVTT`: the text-and-timing renderer, for a subtitle track a browser can
 //! turn on.
 //!
 //! The hard part is not the format, it is knowing when a caption ends — which
 //! is [`crate::render::timeline`]'s problem, shared with every other timed
-//! renderer. What is left here is what WebVTT keeps of a caption: the words,
+//! renderer. What is left here is what `WebVTT` keeps of a caption: the words,
 //! and whether it was at the top of the screen.
 
 use std::fmt::Write as _;
@@ -17,10 +17,13 @@ pub use crate::render::timeline::{MAX_OPEN_MS, PROVISIONAL_MS};
 /// A resolved subtitle cue: text with a start and an end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cue {
+    /// Start timestamp in milliseconds.
     pub start_ms: i64,
+    /// End timestamp in milliseconds.
     pub end_ms: i64,
+    /// Plain cue text with ruby excluded and trailing continuation arrows trimmed.
     pub text: String,
-    /// The caption sat in the upper half of the plane. Japanese broadcasts move
+    /// The caption sat in the upper third of the plane. Japanese broadcasts move
     /// captions up when something at the bottom of the frame matters — a score
     /// bar, a name caption — so a renderer that always places at the bottom
     /// covers exactly what the broadcaster was avoiding.
@@ -33,7 +36,7 @@ pub struct CueStream {
     timeline: Timeline<Body>,
 }
 
-/// What WebVTT keeps of a caption.
+/// What `WebVTT` keeps of a caption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Body {
     text: String,
@@ -41,6 +44,8 @@ struct Body {
 }
 
 impl CueStream {
+    /// Creates an empty cue stream.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -49,8 +54,6 @@ impl CueStream {
     /// if any — which is normally the one before it.
     pub fn push(&mut self, caption: &Caption) -> Option<Cue> {
         let text = visible_text(caption);
-        // An empty one is a clear-screen, or a caption made only of DRCS with
-        // no replacement: nothing to show, but it does end whatever was showing.
         let body = (!text.is_empty()).then(|| Body {
             text,
             top: is_top(caption),
@@ -64,12 +67,14 @@ impl CueStream {
     }
 
     /// The start time of the caption still waiting for its end, if any.
+    #[must_use]
     pub fn open_since(&self) -> Option<i64> {
         self.timeline.open_since()
     }
 
     /// The caption currently on screen as a publishable cue, its end
     /// provisional ([`PROVISIONAL_MS`]) unless the broadcast stated one.
+    #[must_use]
     pub fn pending(&self) -> Option<Cue> {
         self.timeline.pending().map(Cue::from)
     }
@@ -89,9 +94,6 @@ impl From<Timed<Body>> for Cue {
 /// The text a subtitle track should show: the caption's text with ruby already
 /// excluded by the decoder, trimmed of the trailing continuation arrow.
 fn visible_text(caption: &Caption) -> String {
-    // ➡ ends a line that continues in the next caption. It is a reading aid on
-    // a TV screen and clutter in a subtitle track, where the next cue follows
-    // immediately anyway.
     let text = caption.text.trim_end_matches('➡').trim();
     text.lines()
         .map(str::trim)
@@ -105,15 +107,13 @@ fn visible_text(caption: &Caption) -> String {
 ///
 /// A third, not a half: this stream places ordinary dialogue anywhere from 28%
 /// to 61% down the plane, because ARIB captions are positioned per line to dodge
-/// whatever graphics are on screen. WebVTT can only say "up" or "down", so the
+/// whatever graphics are on screen. `WebVTT` can only say "up" or "down", so the
 /// threshold has to be where a caption is unambiguously *not* subtitle-shaped.
 fn is_top(caption: &Caption) -> bool {
     let mut any = false;
     let mut all_top = true;
     for region in caption.regions.iter().filter(|r| !r.is_ruby) {
         any = true;
-        // Saturating: `Caption` is public, so a caller can hand this renderer
-        // a region the decoder would never emit.
         if region.y.saturating_mul(3) >= caption.plane_height {
             all_top = false;
         }
@@ -134,17 +134,18 @@ fn is_top(caption: &Caption) -> bool {
 /// the picture height, and a caption of two, three or four lines grows *upward*
 /// from it rather than off the bottom.
 ///
-/// Bare, with no line alignment after it. WebVTT allows `line:94%,end` and
+/// Bare, with no line alignment after it. `WebVTT` allows `line:94%,end` and
 /// hls.js parses it, but Chromium's own parser throws the whole setting away
 /// when it sees the comma (`cue.line` comes back `auto`, which is how this was
 /// first shipped wrong) — and it has no `lineAlign` to align with in the first
 /// place, since it places a percentage line by the box's bottom edge anyway.
 ///
-/// `internal/caption` in ferrite writes the same setting for the live rendition;
-/// the two have to agree or a channel's captions move when you record it.
+/// Live HLS caption segmenters should write the same setting so recorded and
+/// live captions render at the same vertical position.
 const BOTTOM_LINE: &str = "line:94%";
 
-/// `HH:MM:SS.mmm`, the only timestamp form WebVTT accepts for hours.
+/// `HH:MM:SS.mmm`, the only timestamp form `WebVTT` accepts for hours.
+#[must_use]
 pub fn timestamp(ms: i64) -> String {
     let ms = ms.max(0);
     format!(
@@ -157,14 +158,14 @@ pub fn timestamp(ms: i64) -> String {
 }
 
 fn escape(text: &str) -> String {
-    // & first, or the escapes of the others get mangled.
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
 impl Cue {
-    /// The cue as it appears in a WebVTT file.
+    /// The cue as it appears in a `WebVTT` file.
+    #[must_use]
     pub fn to_block(&self) -> String {
         let mut out = String::new();
         let _ = write!(
@@ -174,20 +175,19 @@ impl Cue {
             timestamp(self.end_ms)
         );
         if self.top {
-            // Two lines down from the top, which clears the channel logos that
-            // sit in the corner.
-            let _ = write!(out, " line:1");
+            out.push_str(" line:1");
         } else {
             let _ = write!(out, " {BOTTOM_LINE}");
         }
-        let _ = writeln!(out);
+        out.push('\n');
         let _ = writeln!(out, "{}", escape(&self.text));
         out
     }
 }
 
-/// A whole WebVTT file: the header plus every cue. For a recording sidecar,
+/// A whole `WebVTT` file: the header plus every cue. For a recording sidecar,
 /// where all the cues are known.
+#[must_use]
 pub fn to_file(cues: &[Cue]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for cue in cues {
@@ -197,7 +197,7 @@ pub fn to_file(cues: &[Cue]) -> String {
     out
 }
 
-/// One WebVTT segment of an HLS subtitle rendition.
+/// One `WebVTT` segment of an HLS subtitle rendition.
 ///
 /// Cue times are the caption's own presentation timestamps — the PTS of the TS
 /// the captions came out of — and `X-TIMESTAMP-MAP` is what tells the player
@@ -206,6 +206,7 @@ pub fn to_file(cues: &[Cue]) -> String {
 /// the stream's own initial PTS to reach its media timeline. It only holds if
 /// the video segments keep their input timestamps (`ffmpeg -copyts`); without
 /// that the video restarts at zero and every cue lands hours late.
+#[must_use]
 pub fn to_segment(cues: &[Cue]) -> String {
     let mut out = String::from("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n");
     for cue in cues {
@@ -266,13 +267,11 @@ mod tests {
     fn an_explicit_duration_is_honoured_but_never_overruns() {
         let mut stream = CueStream::new();
         stream.push(&caption(1_000, "みじかい", Duration::Millis(2_000)));
-        // Nothing follows for a while: the explicit end stands.
         let cue = stream
             .push(&caption(10_000, "つぎ", Duration::Indefinite))
             .unwrap();
         assert_eq!(cue.end_ms, 3_000);
 
-        // Something follows sooner than the stated duration: it wins.
         let mut stream = CueStream::new();
         stream.push(&caption(1_000, "みじかい", Duration::Millis(5_000)));
         let cue = stream
@@ -294,12 +293,10 @@ mod tests {
         assert_eq!(open.end_ms, 1_000 + PROVISIONAL_MS);
         assert_eq!(open.text, "いま出ている");
 
-        // A stated duration is not provisional at all.
         let mut stream = CueStream::new();
         stream.push(&caption(1_000, "みじかい", Duration::Millis(2_000)));
         assert_eq!(stream.pending().unwrap().end_ms, 3_000);
 
-        // Once it closes, the real end supersedes it and nothing is pending.
         let closed = stream
             .push(&caption(1_500, "つぎ", Duration::Indefinite))
             .expect("closed");
@@ -339,11 +336,7 @@ mod tests {
         assert!(!cue.top);
         let block = cue.to_block();
         assert!(block.contains("line:94%"), "{block}");
-        // The percentage form is what turns snapping off, so the setting has to
-        // carry the % — a bare `line:94` would be the 94th line from the top.
         assert!(!block.contains("line:94\n"), "{block}");
-        // And nothing after the percentage: a line alignment there makes
-        // Chromium discard the setting altogether.
         assert!(!block.contains("line:94%,"), "{block}");
     }
 

@@ -3,7 +3,7 @@
 //! These replace `tests/fixtures/{caption,superimpose,psi,drcs}.ts`, which were
 //! slices of a real recording. What each stream must still exercise is written
 //! into it deliberately: a PMT that does not fit one packet, superimpose as
-//! private_stream_2 with no PTS, the ARIB additional symbols, ruby, MSZ, cell
+//! `private_stream_2` with no PTS, the ARIB additional symbols, ruby, MSZ, cell
 //! positioning, and a DRCS glyph.
 
 use super::b24;
@@ -36,6 +36,10 @@ pub const DRCS_CHARACTER_CODE: u16 = 0x4121;
 
 /// One statement of the synthetic caption stream.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test fixture descriptor carries independent synthetic line flags"
+)]
 pub struct Line {
     /// APS line parameter for the text.
     pub row: u8,
@@ -308,7 +312,7 @@ pub fn caption_ts() -> Vec<u8> {
     writer.finish()
 }
 
-/// The superimpose PID: private_stream_2, so no PES header extension and no PTS.
+/// The superimpose PID: `private_stream_2`, so no PES header extension and no PTS.
 pub fn superimpose_ts() -> Vec<u8> {
     let mut writer = TsWriter::new();
     writer.payload(
@@ -332,8 +336,6 @@ pub fn superimpose_ts() -> Vec<u8> {
 pub fn psi_ts() -> Vec<u8> {
     let mut writer = TsWriter::new();
     writer.section(0x0000, &ts::pat_section(SERVICE_ID, PMT_PID));
-    // 162 bytes of private descriptor put the section at 210 bytes, which is
-    // what an NHK PMT measures and is past what one packet carries.
     writer.section(
         PMT_PID,
         &ts::pmt_section(
@@ -386,7 +388,7 @@ pub fn drcs_ts() -> Vec<u8> {
     body.extend_from_slice(&b24::DESIGNATE_DRCS1_G0);
     body.push(b24::LS0);
     body.extend_from_slice(&b24::aps(0, 0));
-    body.push(0x21); // the code the DRCS unit above defined
+    body.push(0x21);
     body.extend_from_slice(&b24::DESIGNATE_KANJI_G0);
     body.push(b24::LS0);
     body.extend_from_slice(&b24::kanji("のテスト。"));

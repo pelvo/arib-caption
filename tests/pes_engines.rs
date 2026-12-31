@@ -17,20 +17,19 @@ fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; TS_PACKET_SIZ
     packet
 }
 
-/// PES header for a private_stream_1 packet with a PTS, then `body`.
+/// PES header for a `private_stream_1` packet with a PTS, then `body`.
 fn pes(body: &[u8], pts_90k: u64) -> Vec<u8> {
     let mut bytes = vec![0x00, 0x00, 0x01, 0xBD];
-    let length = 3 + 5 + body.len();
-    bytes.push((length >> 8) as u8);
-    bytes.push((length & 0xFF) as u8);
+    let length = u16::try_from(3 + 5 + body.len()).expect("PES length fits in u16");
+    bytes.extend_from_slice(&length.to_be_bytes());
     bytes.push(0x80);
-    bytes.push(0x80); // PTS present
-    bytes.push(5); // header length
-    bytes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
-    bytes.push(((pts_90k >> 22) & 0xFF) as u8);
-    bytes.push((((pts_90k >> 15) & 0x7F) as u8) << 1 | 1);
-    bytes.push(((pts_90k >> 7) & 0xFF) as u8);
-    bytes.push(((pts_90k & 0x7F) as u8) << 1 | 1);
+    bytes.push(0x80);
+    bytes.push(5);
+    bytes.push(0x21 | (u8::try_from((pts_90k >> 30) & 0x07).unwrap() << 1));
+    bytes.push(u8::try_from((pts_90k >> 22) & 0xFF).unwrap());
+    bytes.push((u8::try_from((pts_90k >> 15) & 0x7F).unwrap() << 1) | 1);
+    bytes.push(u8::try_from((pts_90k >> 7) & 0xFF).unwrap());
+    bytes.push((u8::try_from(pts_90k & 0x7F).unwrap() << 1) | 1);
     bytes.extend_from_slice(body);
     bytes
 }
@@ -81,7 +80,6 @@ fn mark_scrambled(packet: &mut [u8; TS_PACKET_SIZE]) {
 fn reassembles_one_pes_with_pts() {
     let body = [0x80u8, 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00];
     let mut assembler = PesAssembler::new(0x130);
-    // A PES that fits in one packet completes on PES_packet_length alone.
     let output = assembler.push(&ts_packet(0x130, true, 0, &pes(&body, 90_000)));
     let packet: PesPacket = output.expect("completed PES");
     assert_eq!(packet.pts_90k, Some(90_000));

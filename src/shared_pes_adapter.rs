@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 
 use tuner_codec::pes::{
     PacketizedElementaryStream, PacketizedElementaryStreamAssembler,
-    parse_packetized_elementary_stream, ticks_to_ms, transport_stream_packet_view,
+    PacketizedElementaryStreamError, parse_packetized_elementary_stream, ticks_to_ms,
+    transport_stream_packet_view,
 };
 use tuner_codec::ts::TransportStreamPacket;
 
@@ -20,8 +21,10 @@ pub struct PesPacket {
 
 impl PesPacket {
     /// PTS in milliseconds.
+    #[must_use]
     pub fn pts_ms(&self) -> Option<i64> {
-        self.pts_90k.map(|pts| ticks_to_ms(pts) as i64)
+        self.pts_90k
+            .and_then(|pts| i64::try_from(ticks_to_ms(pts)).ok())
     }
 }
 
@@ -34,22 +37,34 @@ pub struct PesAssembler {
     pid: u16,
     inner: PacketizedElementaryStreamAssembler,
     pending: VecDeque<PesPacket>,
+    last_error: Option<PacketizedElementaryStreamError>,
     /// Packets dropped because the continuity counter jumped.
     pub discontinuities: u64,
 }
 
 impl PesAssembler {
+    /// Creates a PES assembler bound to `pid`.
+    #[must_use]
     pub fn new(pid: u16) -> Self {
         Self {
             pid,
             inner: PacketizedElementaryStreamAssembler::new(pid),
             pending: VecDeque::new(),
+            last_error: None,
             discontinuities: 0,
         }
     }
 
+    /// Returns the transport PID this assembler listens to.
+    #[must_use]
     pub fn pid(&self) -> u16 {
         self.pid
+    }
+
+    /// Returns the most recent PES assembly error recorded by [`Self::push`] or [`Self::flush`].
+    #[must_use]
+    pub fn last_error(&self) -> Option<&PacketizedElementaryStreamError> {
+        self.last_error.as_ref()
     }
 
     /// Push one TS packet. Packets for other PIDs are ignored.
@@ -60,9 +75,14 @@ impl PesAssembler {
             return None;
         }
 
-        if let Ok(completed) = self.inner.append(&packet) {
-            self.pending
-                .extend(completed.into_iter().filter_map(into_public));
+        match self.inner.append(&packet) {
+            Ok(completed) => {
+                self.pending
+                    .extend(completed.into_iter().filter_map(into_public));
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
         }
         self.discontinuities = self.inner.continuity_drop_count();
         self.pending.pop_front()
@@ -75,10 +95,16 @@ impl PesAssembler {
     }
 
     fn queue_flushed(&mut self) {
-        if let Ok(Some(completed)) = self.inner.flush()
-            && let Some(packet) = into_public(completed)
-        {
-            self.pending.push_back(packet);
+        match self.inner.flush() {
+            Ok(Some(completed)) => {
+                if let Some(packet) = into_public(completed) {
+                    self.pending.push_back(packet);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.last_error = Some(error);
+            }
         }
     }
 }
@@ -92,6 +118,7 @@ fn into_public(packet: PacketizedElementaryStream) -> Option<PesPacket> {
 
 /// The presentation timestamp of an audio or video PES unit start, in
 /// milliseconds.
+#[must_use]
 pub fn pes_pts_ms(packet: &[u8]) -> Option<i64> {
     let packet = transport_stream_packet_view(packet)?;
     if packet.transport_error_indicator
@@ -106,5 +133,5 @@ pub fn pes_pts_ms(packet: &[u8]) -> Option<i64> {
     }
     parsed
         .presentation_timestamp_90khz
-        .map(|pts| ticks_to_ms(pts) as i64)
+        .and_then(|pts| i64::try_from(ticks_to_ms(pts)).ok())
 }

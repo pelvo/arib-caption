@@ -1,8 +1,8 @@
 //! Just enough MPEG-TS to find the caption PID and reassemble its PES packets.
 //!
 //! This exists because the caption stream reaches us as a transport stream and
-//! nothing else in the pipeline will hand it over decoded: ferrite feeds a
-//! service TS from its fanout, and a recording on disk is the same bytes. A
+//! nothing else in the pipeline will hand it over decoded: a live receiver
+//! fanout feeds a service TS, and a recording on disk is the same bytes. A
 //! full demuxer is not needed — one PID, one PES per presentation, and the PTS
 //! that goes with it.
 //!
@@ -13,6 +13,7 @@
 
 use tuner_codec::pes::transport_stream_packet_view;
 
+/// Fixed byte size of one MPEG-TS packet.
 pub const TS_PACKET_SIZE: usize = 188;
 pub(crate) const SYNC_BYTE: u8 = 0x47;
 
@@ -21,14 +22,18 @@ pub use crate::shared_pes_adapter::{PesAssembler, PesPacket, pes_pts_ms};
 /// A caption-carrying elementary stream found in the PMT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptionStream {
+    /// Transport PID carrying this caption or superimpose stream.
     pub pid: u16,
+    /// MPEG-TS `program_number` / service ID from the PMT.
     pub service_id: u16,
-    /// The stream_identifier_descriptor's component tag, which is what
-    /// distinguishes captions (0x30..0x37) from superimpose (0x38..0x3F).
+    /// The `stream_identifier_descriptor` component tag, which distinguishes
+    /// captions (`0x30..=0x37`) from superimpose (`0x38..=0x3F`).
     pub component_tag: Option<u8>,
 }
 
 impl CaptionStream {
+    /// Returns `true` when the component tag belongs to the superimpose range (`0x38..=0x3F`).
+    #[must_use]
     pub fn is_superimpose(&self) -> bool {
         matches!(self.component_tag, Some(tag) if (0x38..=0x3f).contains(&tag))
     }
@@ -42,12 +47,14 @@ impl CaptionStream {
 /// all on a real broadcast.
 #[derive(Debug, Default)]
 pub struct ServiceScanner {
-    pmt_pids: Vec<(u16, u16)>, // (program_number, pmt_pid)
+    pmt_pids: Vec<(u16, u16)>,
     readers: Vec<(u16, SectionReader)>,
     found: Vec<CaptionStream>,
 }
 
 impl ServiceScanner {
+    /// Creates an empty PAT/PMT scanner.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -59,21 +66,21 @@ impl ServiceScanner {
         };
         let pid = packet.pid;
         let is_pat = pid == 0;
-        let is_pmt = self.pmt_pids.iter().any(|&(_, p)| p == pid);
-        if !is_pat && !is_pmt {
+        let is_known_pmt = self.pmt_pids.iter().any(|&(_, p)| p == pid);
+        if !is_pat && !is_known_pmt {
             return &self.found;
         }
 
-        // Collect first, parse after: the reader borrow has to end before
-        // parse_pat can touch self.pmt_pids.
         let sections = {
-            let reader = match self.readers.iter().position(|&(p, _)| p == pid) {
-                Some(i) => &mut self.readers[i].1,
-                None => {
-                    self.readers.push((pid, SectionReader::default()));
-                    &mut self.readers.last_mut().unwrap().1
-                }
+            let reader_index = if let Some(index) = self.readers.iter().position(|&(p, _)| p == pid)
+            {
+                index
+            } else {
+                let index = self.readers.len();
+                self.readers.push((pid, SectionReader::default()));
+                index
             };
+            let reader = &mut self.readers[reader_index].1;
             let mut sections = Vec::new();
             reader.push(packet, &mut sections);
             sections
@@ -88,11 +95,14 @@ impl ServiceScanner {
         &self.found
     }
 
+    /// Returns every caption or superimpose stream discovered so far.
+    #[must_use]
     pub fn streams(&self) -> &[CaptionStream] {
         &self.found
     }
 
     /// The caption (not superimpose) PID, if one has been seen.
+    #[must_use]
     pub fn caption_pid(&self) -> Option<u16> {
         self.found
             .iter()
@@ -101,6 +111,7 @@ impl ServiceScanner {
     }
 
     /// The superimpose PID, if one has been seen.
+    #[must_use]
     pub fn superimpose_pid(&self) -> Option<u16> {
         self.found
             .iter()
@@ -115,11 +126,9 @@ impl ServiceScanner {
         let Some(body) = section_body(section) else {
             return;
         };
-        // program_number(2) + PMT PID(2) per entry, after the 5 bytes of
-        // table-specific header that section_body already skipped.
         for entry in body.as_chunks::<4>().0 {
-            let program = ((entry[0] as u16) << 8) | entry[1] as u16;
-            let pid = (((entry[2] & 0x1f) as u16) << 8) | entry[3] as u16;
+            let program = (u16::from(entry[0]) << 8) | u16::from(entry[1]);
+            let pid = (u16::from(entry[2] & 0x1f) << 8) | u16::from(entry[3]);
             if program != 0 && !self.pmt_pids.iter().any(|&(pr, _)| pr == program) {
                 self.pmt_pids.push((program, pid));
             }
@@ -130,31 +139,25 @@ impl ServiceScanner {
         if section.is_empty() || section[0] != 0x02 {
             return;
         }
-        // section_body() enforces the 8-byte minimum, so the service-id read
-        // below must follow it: a section_length of 0 or 1 yields a 3- or
-        // 4-byte section, and indexing [3] and [4] first panicked on it. The
-        // bytes read here sit inside the header section_body has validated.
         let Some(body) = section_body(section) else {
             return;
         };
-        let service_id = ((section[3] as u16) << 8) | section[4] as u16;
+        let service_id = (u16::from(section[3]) << 8) | u16::from(section[4]);
         if body.len() < 4 {
             return;
         }
-        let program_info_length = (((body[2] & 0x0f) as usize) << 8) | body[3] as usize;
+        let program_info_length = (usize::from(body[2] & 0x0f) << 8) | usize::from(body[3]);
         let mut off = 4 + program_info_length;
         while off + 5 <= body.len() {
             let stream_type = body[off];
-            let pid = (((body[off + 1] & 0x1f) as u16) << 8) | body[off + 2] as u16;
-            let es_info_length = (((body[off + 3] & 0x0f) as usize) << 8) | body[off + 4] as usize;
+            let pid = (u16::from(body[off + 1] & 0x1f) << 8) | u16::from(body[off + 2]);
+            let es_info_length =
+                (usize::from(body[off + 3] & 0x0f) << 8) | usize::from(body[off + 4]);
             let desc_start = off + 5;
             let desc_end = desc_start + es_info_length;
             if desc_end > body.len() {
                 break;
             }
-            // 0x06 is PES carrying private data — captions, superimpose, and
-            // the data broadcasting streams all share it, so the component tag
-            // decides.
             if stream_type == 0x06 {
                 let component_tag = component_tag(&body[desc_start..desc_end]);
                 if matches!(component_tag, Some(tag) if (0x30..=0x3f).contains(&tag)) {
@@ -229,15 +232,13 @@ impl SectionReader {
             if rest.is_empty() {
                 return;
             }
-            let pointer = (rest[0] as usize).min(rest.len() - 1);
+            let pointer = usize::from(rest[0]).min(rest.len() - 1);
             rest = &rest[1..];
             let (tail, next) = rest.split_at(pointer);
             if self.started {
                 self.buf.extend_from_slice(tail);
                 self.drain(out);
             }
-            // A section start abandons anything still incomplete: its missing
-            // bytes are never coming.
             self.buf.clear();
             self.started = !next.is_empty() && next[0] != 0xff;
             if self.started {
@@ -257,14 +258,13 @@ impl SectionReader {
 
     fn drain(&mut self, out: &mut Vec<Vec<u8>>) {
         while self.started && self.buf.len() >= 3 {
-            let length = (((self.buf[1] & 0x0f) as usize) << 8) | self.buf[2] as usize;
+            let length = (usize::from(self.buf[1] & 0x0f) << 8) | usize::from(self.buf[2]);
             let total = 3 + length;
             if self.buf.len() < total {
                 return;
             }
             out.push(self.buf[..total].to_vec());
             self.buf.drain(..total);
-            // What follows is another section or 0xFF stuffing.
             if self.buf.first().is_none_or(|&b| b == 0xff) {
                 self.buf.clear();
                 self.started = false;
@@ -284,7 +284,6 @@ struct PsiPayloadPacket<'a> {
     scrambling_control: u8,
 }
 
-/// Borrowed fields of a valid TS packet carrying PSI payload bytes.
 fn payload_of(packet: &[u8]) -> Option<PsiPayloadPacket<'_>> {
     let parsed = transport_stream_packet_view(packet)?;
     if !parsed.has_payload || parsed.payload.is_empty() {
@@ -301,19 +300,15 @@ fn payload_of(packet: &[u8]) -> Option<PsiPayloadPacket<'_>> {
     })
 }
 
-/// Contents of a section between its header and its CRC, or `None` if the
-/// section does not fit in this packet.
 fn section_body(section: &[u8]) -> Option<&[u8]> {
     if section.len() < 8 {
         return None;
     }
-    let section_length = (((section[1] & 0x0f) as usize) << 8) | section[2] as usize;
+    let section_length = (usize::from(section[1] & 0x0f) << 8) | usize::from(section[2]);
     let end = 3 + section_length;
     if end > section.len() || section_length < 9 {
         return None;
     }
-    // Skip the 5 bytes after section_length (table id extension, version,
-    // section numbers) and stop before the 4-byte CRC.
     Some(&section[8..end - 4])
 }
 
@@ -321,9 +316,8 @@ fn component_tag(descriptors: &[u8]) -> Option<u8> {
     let mut off = 0usize;
     while off + 2 <= descriptors.len() {
         let tag = descriptors[off];
-        let len = descriptors[off + 1] as usize;
+        let len = usize::from(descriptors[off + 1]);
         let body = descriptors.get(off + 2..off + 2 + len)?;
-        // stream_identifier_descriptor
         if tag == 0x52 && !body.is_empty() {
             return Some(body[0]);
         }
@@ -341,20 +335,41 @@ pub struct PacketSplitter {
 }
 
 impl PacketSplitter {
+    /// Maximum internal buffer size retained across calls to [`Self::feed`].
+    pub const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Creates a new unsynchronized packet splitter.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Append bytes, then call [`PacketSplitter::next_packet`] until it is None.
+    /// Append bytes, then call [`PacketSplitter::next_packet`] until it is `None`.
+    ///
+    /// Excess leading bytes beyond [`Self::MAX_BUFFER_BYTES`] are dropped and
+    /// alignment resets so an undrained or adversarial feed cannot grow memory
+    /// without bound.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.len() >= Self::MAX_BUFFER_BYTES {
+            self.buf.clear();
+            self.synced = false;
+            self.buf
+                .extend_from_slice(&bytes[bytes.len() - Self::MAX_BUFFER_BYTES..]);
+            return;
+        }
+        let total = self.buf.len().saturating_add(bytes.len());
+        if total > Self::MAX_BUFFER_BYTES {
+            let drop_bytes = total - Self::MAX_BUFFER_BYTES;
+            let drain_count = drop_bytes.min(self.buf.len());
+            self.buf.drain(..drain_count);
+            self.synced = false;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
+    /// Extracts the next synchronized 188-byte packet, if one is buffered.
     pub fn next_packet(&mut self) -> Option<[u8; TS_PACKET_SIZE]> {
         if !self.synced {
-            // Resync: a sync byte that is followed by another one a packet
-            // later. A single 0x47 inside video payload is common; two in step
-            // is not.
             let mut i = 0usize;
             loop {
                 if i + TS_PACKET_SIZE + 1 > self.buf.len() {
@@ -375,7 +390,6 @@ impl PacketSplitter {
             return None;
         }
         if self.buf[0] != SYNC_BYTE {
-            // Lost alignment — resync on the next call.
             self.synced = false;
             self.buf.drain(..1);
             return None;
@@ -403,7 +417,7 @@ mod tests {
         } else {
             p[3] = 0x30 | (cc & 0x0f);
             let adaptation_length = TS_PACKET_SIZE - 5 - payload.len();
-            p[4] = adaptation_length as u8;
+            p[4] = u8::try_from(adaptation_length).expect("adaptation length fits in u8");
             if adaptation_length != 0 {
                 p[5] = 0;
             }
@@ -426,7 +440,7 @@ mod tests {
             0x04,
             0x00,
             0xE0 | ((pmt_pid >> 8) as u8 & 0x1f),
-            pmt_pid as u8,
+            (pmt_pid & 0xff) as u8,
             0x00,
             0x00,
             0x00,
@@ -450,7 +464,7 @@ mod tests {
             0x00,
             0x06,
             0xE0 | ((caption_pid >> 8) as u8 & 0x1f),
-            caption_pid as u8,
+            (caption_pid & 0xff) as u8,
             0xF0,
             0x03,
             0x52,
@@ -491,7 +505,6 @@ mod tests {
         const PMT_PID: u16 = 0x0100;
         const CAPTION_PID: u16 = 0x0130;
 
-        // A damaged PAT must not make its PMT PID watchable.
         let mut scanner = ServiceScanner::new();
         let mut pat = ts_packet(0, true, 0, &section_start(&pat_section(PMT_PID)));
         mark_damage(&mut pat);
@@ -504,8 +517,6 @@ mod tests {
         ));
         assert_eq!(scanner.caption_pid(), None);
 
-        // Damage in a split PMT invalidates the first fragment. A later tail
-        // remains unusable until a clean PUSI starts a new section.
         let mut scanner = ServiceScanner::new();
         feed_pat(&mut scanner, PMT_PID, 0);
         let pmt = pmt_section(CAPTION_PID);
@@ -619,7 +630,7 @@ mod tests {
         let mut split = PacketSplitter::new();
         let a = ts_packet(0x130, true, 0, &[0x01]);
         let b = ts_packet(0x130, false, 1, &[0x02]);
-        let mut stream = vec![0x00, 0x47, 0x11]; // junk, including a false sync
+        let mut stream = vec![0x00, 0x47, 0x11];
         stream.extend_from_slice(&a);
         stream.extend_from_slice(&b);
         split.feed(&stream);
@@ -630,12 +641,26 @@ mod tests {
     }
 
     #[test]
+    fn splitter_caps_buffered_bytes_and_recovers_alignment() {
+        let mut split = PacketSplitter::new();
+        let chunk = vec![0xAA; 1024 * 1024];
+        for _ in 0..6 {
+            split.feed(&chunk);
+            assert!(split.buf.len() <= PacketSplitter::MAX_BUFFER_BYTES);
+        }
+
+        let a = ts_packet(0x130, true, 0, &[0x01]);
+        let b = ts_packet(0x130, false, 1, &[0x02]);
+        split.feed(&a);
+        split.feed(&b);
+        let first = split.next_packet().expect("first packet after cap");
+        assert_eq!(first[..4], a[..4]);
+        let second = split.next_packet().expect("second packet after cap");
+        assert_eq!(second[..4], b[..4]);
+    }
+
+    #[test]
     fn a_pmt_too_short_to_hold_a_service_id_is_ignored_rather_than_panicking() {
-        // parse_pmt read section[3..=4] for the service id before
-        // section_body() validated the 8-byte minimum, so a section_length of
-        // 0 or 1 produced a 3- or 4-byte "PMT" that indexed past its end.
-        // Slice indexing is bounds-checked in every profile, so this panicked
-        // in release too, not only in debug.
         const PMT_PID: u16 = 0x0100;
 
         for section_length in [0x00u8, 0x01] {

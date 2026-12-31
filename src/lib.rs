@@ -17,7 +17,7 @@
 //!
 //! [`model::Caption`] is the contract. It carries positions, colours, sizes and
 //! DRCS glyphs — everything the broadcast sent — so a renderer chooses how much
-//! of that to keep: WebVTT keeps the text and the timing, ASS keeps the
+//! of that to keep: `WebVTT` keeps the text and the timing, ASS keeps the
 //! placement too, and JSON keeps all of it by rendering none of it — the
 //! model itself, for a consumer that draws the caption somewhere this crate
 //! cannot reach.

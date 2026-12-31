@@ -13,28 +13,34 @@
 
 use crate::model::CaptionKind;
 
+/// Errors returned while parsing a caption PES data group or data unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
     /// Fewer bytes than the structure being read requires.
     Truncated,
-    /// `data_identifier` was neither 0x80 (caption) nor 0x81 (superimpose).
+    /// `data_identifier` was neither `0x80` (caption) nor `0x81` (superimpose).
     BadDataIdentifier(u8),
-    /// `private_stream_id` must be 0xFF.
+    /// `private_stream_id` must be `0xFF`.
     BadPrivateStreamId(u8),
-    /// A data unit must start with the 0x1F separator.
+    /// A data unit must start with the `0x1F` separator.
     BadUnitSeparator(u8),
-    /// `num_languages` outside 1..=2.
+    /// `num_languages` outside `1..=2`.
     BadLanguageCount(u8),
+    /// A 5-byte BCD timecode contained a nibble outside `0..=9`.
+    InvalidTimecode,
 }
 
 impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ParseError::Truncated => write!(f, "truncated"),
-            ParseError::BadDataIdentifier(v) => write!(f, "bad data_identifier 0x{v:02X}"),
-            ParseError::BadPrivateStreamId(v) => write!(f, "bad private_stream_id 0x{v:02X}"),
-            ParseError::BadUnitSeparator(v) => write!(f, "bad unit_separator 0x{v:02X}"),
-            ParseError::BadLanguageCount(v) => write!(f, "bad num_languages {v}"),
+            ParseError::Truncated => formatter.write_str("truncated"),
+            ParseError::BadDataIdentifier(v) => write!(formatter, "bad data_identifier 0x{v:02X}"),
+            ParseError::BadPrivateStreamId(v) => {
+                write!(formatter, "bad private_stream_id 0x{v:02X}")
+            }
+            ParseError::BadUnitSeparator(v) => write!(formatter, "bad unit_separator 0x{v:02X}"),
+            ParseError::BadLanguageCount(v) => write!(formatter, "bad num_languages {v}"),
+            ParseError::InvalidTimecode => formatter.write_str("invalid BCD timecode"),
         }
     }
 }
@@ -48,21 +54,23 @@ impl std::error::Error for ParseError {}
 /// block sent again (ARIB TR-B14 4.2.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
+    /// Data-group sequence A (bit 5 clear).
     A,
+    /// Data-group sequence B (bit 5 set).
     B,
 }
 
 /// Presentation time mode of a data group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tmd {
-    /// 00 — free: present when it arrives (the ordinary case; timing comes
+    /// `00` — free: present when it arrives (the ordinary case; timing comes
     /// from the PES PTS).
     Free,
-    /// 01 — real time: an STM accompanies the statement.
+    /// `01` — real time: an STM accompanies the statement.
     RealTime,
-    /// 10 — offset time: an OTM gives an offset to apply.
+    /// `10` — offset time: an OTM gives an offset to apply.
     OffsetTime,
-    /// 11 — reserved.
+    /// `11` — reserved.
     Reserved,
 }
 
@@ -77,39 +85,56 @@ impl Tmd {
     }
 }
 
-/// A 5-byte BCD timecode (OTM / STM): hh:mm:ss.mmm.
+/// A 5-byte BCD timecode (OTM / STM): `hh:mm:ss.mmm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timecode {
+    /// Hours (`0..=99`).
     pub hour: u8,
+    /// Minutes (`0..=99`).
     pub minute: u8,
+    /// Seconds (`0..=99`).
     pub second: u8,
+    /// Milliseconds (`0..=999`).
     pub millis: u16,
 }
 
+fn bcd_nibble(nibble: u8) -> Result<u16, ParseError> {
+    if nibble <= 9 {
+        Ok(u16::from(nibble))
+    } else {
+        Err(ParseError::InvalidTimecode)
+    }
+}
+
+fn bcd_pair(byte: u8) -> Result<u8, ParseError> {
+    let high = bcd_nibble(byte >> 4)?;
+    let low = bcd_nibble(byte & 0x0f)?;
+    Ok(u8::try_from(high * 10 + low).expect("two BCD digits fit in u8"))
+}
+
 impl Timecode {
-    fn parse(b: &[u8]) -> Timecode {
-        // Nine BCD digits packed into the first 4.5 bytes: HH MM SS mmm, with
-        // the low nibble of the last byte reserved.
-        let d = |byte: u8, high: bool| -> u16 {
-            if high {
-                (byte >> 4) as u16
-            } else {
-                (byte & 0x0f) as u16
-            }
-        };
-        Timecode {
-            hour: (d(b[0], true) * 10 + d(b[0], false)) as u8,
-            minute: (d(b[1], true) * 10 + d(b[1], false)) as u8,
-            second: (d(b[2], true) * 10 + d(b[2], false)) as u8,
-            millis: d(b[3], true) * 100 + d(b[3], false) * 10 + d(b[4], true),
-        }
+    fn parse(b: &[u8]) -> Result<Timecode, ParseError> {
+        let hour = bcd_pair(b[0])?;
+        let minute = bcd_pair(b[1])?;
+        let second = bcd_pair(b[2])?;
+        let ms_hundreds = bcd_nibble(b[3] >> 4)?;
+        let ms_tens = bcd_nibble(b[3] & 0x0f)?;
+        let ms_ones = bcd_nibble(b[4] >> 4)?;
+        Ok(Timecode {
+            hour,
+            minute,
+            second,
+            millis: ms_hundreds * 100 + ms_tens * 10 + ms_ones,
+        })
     }
 
+    /// Converts the timecode into total milliseconds.
+    #[must_use]
     pub fn as_millis(&self) -> i64 {
-        (self.hour as i64) * 3_600_000
-            + (self.minute as i64) * 60_000
-            + (self.second as i64) * 1_000
-            + self.millis as i64
+        i64::from(self.hour) * 3_600_000
+            + i64::from(self.minute) * 60_000
+            + i64::from(self.second) * 1_000
+            + i64::from(self.millis)
     }
 }
 
@@ -126,9 +151,9 @@ pub struct LanguageInfo {
     pub display_condition: Option<u8>,
     /// ISO 639-2, e.g. `*b"jpn"`.
     pub iso639: [u8; 3],
-    /// Raw writing-format value from management data (Table 9-7). Values 0..=4
-    /// map directly to CSI SWF; values 6..=13 map to SWF 5..=12. Value 5 and
-    /// values above 13 are reserved.
+    /// Raw writing-format value from management data (Table 9-7). Values `0..=4`
+    /// map directly to CSI SWF; values `6..=13` map to SWF `5..=12`. Value `5`
+    /// and values above `13` are reserved.
     pub format: u8,
     /// Character coding: 0 = 8-bit B24, 1 = UCS (UTF-8).
     pub tcs: u8,
@@ -139,20 +164,28 @@ pub struct LanguageInfo {
 /// Header common to both kinds of data group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataGroupHeader {
+    /// Interleaved data-group sequence (`A` or `B`).
     pub group: Group,
-    /// 0 for management data, 1..=8 for a language's statement data.
+    /// `0` for management data, `1..=8` for a language's statement data.
     pub id: u8,
+    /// 2-bit `data_group_version` field.
     pub version: u8,
+    /// `data_group_link_number` byte.
     pub link_number: u8,
+    /// `last_data_group_link_number` byte.
     pub last_link_number: u8,
+    /// Byte size of the data-group body.
     pub size: usize,
 }
 
 /// Caption management data: what the following statements will look like.
 #[derive(Clone, Debug)]
 pub struct Management<'a> {
+    /// Time management mode (`TMD`).
     pub tmd: Tmd,
+    /// Offset time (`OTM`), present when `tmd == Tmd::OffsetTime`.
     pub otm: Option<Timecode>,
+    /// Declared caption languages.
     pub languages: Vec<LanguageInfo>,
     units: &'a [u8],
 }
@@ -160,56 +193,69 @@ pub struct Management<'a> {
 /// Caption statement data: one screen of caption, as control codes and text.
 #[derive(Clone, Debug)]
 pub struct Statement<'a> {
-    /// Which language's statement this is (the data group id, 1..=8).
+    /// Which language's statement this is (the data group id, `1..=8`).
     pub language_id: u8,
+    /// Time management mode (`TMD`).
     pub tmd: Tmd,
+    /// Statement presentation time (`STM`), present for real-time and offset-time modes.
     pub stm: Option<Timecode>,
     units: &'a [u8],
 }
 
 impl<'a> Management<'a> {
+    /// Iterates over the data units carried by this management block.
+    #[must_use]
     pub fn units(&self) -> DataUnits<'a> {
         DataUnits { rest: self.units }
     }
 }
 
 impl<'a> Statement<'a> {
+    /// Iterates over the data units carried by this statement block.
+    #[must_use]
     pub fn units(&self) -> DataUnits<'a> {
         DataUnits { rest: self.units }
     }
 }
 
+/// Payload body of a parsed caption data group.
 #[derive(Clone, Debug)]
 pub enum DataGroup<'a> {
+    /// Management data (`data_group_id == 0`).
     Management(Management<'a>),
+    /// Language statement data (`data_group_id >= 1`).
     Statement(Statement<'a>),
 }
 
 /// A parsed caption PES payload.
 #[derive(Clone, Debug)]
 pub struct Parsed<'a> {
+    /// Caption or superimpose stream kind from `data_identifier`.
     pub kind: CaptionKind,
+    /// Parsed data-group header fields.
     pub header: DataGroupHeader,
+    /// Parsed management or statement data group.
     pub group: DataGroup<'a>,
 }
 
 /// What a data unit holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataUnitKind {
-    /// 0x20 — the statement body: control codes and character bytes.
+    /// `0x20` — the statement body: control codes and character bytes.
     StatementBody,
-    /// 0x28 — geometric shape.
+    /// `0x28` — geometric shape.
     GeometricShape,
-    /// 0x2C — additional sound (built-in sound data).
+    /// `0x2C` — additional sound (built-in sound data).
     AdditionalSound,
-    /// 0x30 — DRCS with 1-byte codes.
+    /// `0x30` — DRCS with 1-byte codes.
     Drcs1,
-    /// 0x31 — DRCS with 2-byte codes.
+    /// `0x31` — DRCS with 2-byte codes.
     Drcs2,
-    /// 0x34 — colour map.
+    /// `0x34` — colour map.
     ColorMap,
-    /// 0x35 — bitmap.
+    /// `0x35` — bitmap.
     Bitmap,
+    /// Unrecognized `data_unit_parameter` byte.
     Unknown(u8),
 }
 
@@ -228,15 +274,18 @@ impl DataUnitKind {
     }
 }
 
+/// One borrowed data unit inside a caption data group.
 #[derive(Clone, Copy, Debug)]
 pub struct DataUnit<'a> {
+    /// Data-unit payload kind.
     pub kind: DataUnitKind,
+    /// Borrowed data-unit bytes.
     pub bytes: &'a [u8],
 }
 
 /// Iterator over the data units of a data group.
 ///
-/// Yields a `ParseError` and then stops if the loop is malformed: a data group
+/// Yields a [`ParseError`] and then stops if the loop is malformed: a data group
 /// arrives whole or not at all, so there is nothing to resynchronize to.
 #[derive(Clone, Debug)]
 pub struct DataUnits<'a> {
@@ -272,10 +321,16 @@ impl<'a> Iterator for DataUnits<'a> {
 }
 
 fn be24(b: &[u8]) -> usize {
-    ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize)
+    (usize::from(b[0]) << 16) | (usize::from(b[1]) << 8) | usize::from(b[2])
 }
 
 /// Parse one caption PES payload (starting at `data_identifier`).
+///
+/// # Errors
+///
+/// Returns [`ParseError`] when the payload is truncated, carries an unexpected
+/// `data_identifier` or `private_stream_id`, declares an unsupported language
+/// count, or contains a non-BCD timecode nibble.
 pub fn parse(payload: &[u8]) -> Result<Parsed<'_>, ParseError> {
     if payload.len() < 3 {
         return Err(ParseError::Truncated);
@@ -290,25 +345,19 @@ pub fn parse(payload: &[u8]) -> Result<Parsed<'_>, ParseError> {
         return Err(ParseError::BadPrivateStreamId(payload[1]));
     }
 
-    // PES_data_packet_header_length is the low nibble; the header itself is
-    // of no interest to us.
-    let begin = 3 + (payload[2] & 0x0f) as usize;
+    let begin = 3 + usize::from(payload[2] & 0x0f);
     if begin + 5 > payload.len() {
         return Err(ParseError::Truncated);
     }
 
     let data_group_id = (payload[begin] & 0b1111_1100) >> 2;
-    // Bit 5 selects the interleaved sequence; the low 5 bits are the id
-    // proper. libaribcaption reads the group as `(id & 0xF0) >> 8`, which is
-    // always 0 — harmless there, but it means a mid-stream management change
-    // is taken for a retransmission and dropped. We read the bit.
     let group = if data_group_id & 0x20 != 0 {
         Group::B
     } else {
         Group::A
     };
     let id = data_group_id & 0x1f;
-    let size = ((payload[begin + 3] as usize) << 8) | payload[begin + 4] as usize;
+    let size = (usize::from(payload[begin + 3]) << 8) | usize::from(payload[begin + 4]);
     let body_start = begin + 5;
     if body_start + size > payload.len() {
         return Err(ParseError::Truncated);
@@ -347,7 +396,7 @@ fn parse_management(body: &[u8]) -> Result<Management<'_>, ParseError> {
         if off + 5 > body.len() {
             return Err(ParseError::Truncated);
         }
-        let tc = Timecode::parse(&body[off..off + 5]);
+        let tc = Timecode::parse(&body[off..off + 5])?;
         off += 5;
         Some(tc)
     } else {
@@ -363,7 +412,7 @@ fn parse_management(body: &[u8]) -> Result<Management<'_>, ParseError> {
         return Err(ParseError::BadLanguageCount(num_languages));
     }
 
-    let mut languages = Vec::with_capacity(num_languages as usize);
+    let mut languages = Vec::with_capacity(usize::from(num_languages));
     for _ in 0..num_languages {
         if off + 5 > body.len() {
             return Err(ParseError::Truncated);
@@ -372,7 +421,6 @@ fn parse_management(body: &[u8]) -> Result<Management<'_>, ParseError> {
         let dmf = body[off] & 0b0000_1111;
         off += 1;
 
-        // These three display modes are followed by a display-condition byte.
         let display_condition = if matches!(dmf, 0b1100..=0b1110) {
             if off >= body.len() {
                 return Err(ParseError::Truncated);
@@ -421,14 +469,11 @@ fn parse_statement(language_id: u8, body: &[u8]) -> Result<Statement<'_>, ParseE
     let tmd = Tmd::from_bits((body[0] & 0b1100_0000) >> 6);
     let mut off = 1usize;
 
-    // Both real-time and offset-time statements carry a 5-byte STM. We keep it
-    // for the record; presentation time comes from the PES PTS, which is what
-    // every player has and what the segmenter must align to.
     let stm = if matches!(tmd, Tmd::RealTime | Tmd::OffsetTime) {
         if off + 5 > body.len() {
             return Err(ParseError::Truncated);
         }
-        let tc = Timecode::parse(&body[off..off + 5]);
+        let tc = Timecode::parse(&body[off..off + 5])?;
         off += 5;
         Some(tc)
     } else {
@@ -460,18 +505,11 @@ fn data_unit_loop(body: &[u8], off: usize) -> Result<&[u8], ParseError> {
 mod tests {
     use super::*;
 
-    // A minimal management data group: TMD free, one language "jpn" with
-    // writing format 7 (960x540 horizontal), and an empty data unit loop.
     #[test]
     fn parses_management_data() {
         let payload = [
-            0x80, 0xff, 0xf0, // data_identifier, private_stream_id, no header
-            0x00, 0x00, 0x00, 0x00, 0x0a, // data_group_id 0 (mgmt), size 10
-            0x00, // TMD free
-            0x01, // one language
-            0x00, // language_tag 0, DMF 0
-            b'j', b'p', b'n', 0x70, // format 7, TCS 0, rollup 0
-            0x00, 0x00, 0x00, // data_unit_loop_length 0
+            0x80, 0xff, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, b'j', b'p', b'n',
+            0x70, 0x00, 0x00, 0x00,
         ];
         let parsed = parse(&payload).expect("parse");
         assert_eq!(parsed.kind, CaptionKind::Caption);
@@ -492,19 +530,15 @@ mod tests {
     #[test]
     fn parses_statement_data_units() {
         let payload = [
-            0x80, 0xff, 0xf0, //
-            0x04, 0x00, 0x00, 0x00, 0x0b, // data_group_id 1 (statement), size 11
-            0x00, // TMD free
-            0x00, 0x00, 0x07, // data_unit_loop_length 7 (5 header + 2 body)
-            0x1f, 0x20, 0x00, 0x00, 0x02, // statement body, 2 bytes
-            0x41, 0x42,
+            0x80, 0xff, 0xf0, 0x04, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x07, 0x1f, 0x20,
+            0x00, 0x00, 0x02, 0x41, 0x42,
         ];
         let parsed = parse(&payload).expect("parse");
         let DataGroup::Statement(s) = parsed.group else {
             panic!("expected statement data");
         };
         assert_eq!(s.language_id, 1);
-        let units: Vec<_> = s.units().map(|u| u.unwrap()).collect();
+        let units: Vec<_> = s.units().map(Result::unwrap).collect();
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].kind, DataUnitKind::StatementBody);
         assert_eq!(units[0].bytes, &[0x41, 0x42]);
@@ -524,12 +558,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_non_bcd_timecode_nibbles() {
+        assert_eq!(
+            Timecode::parse(&[0x12, 0x34, 0x56, 0x78, 0x90]),
+            Ok(Timecode {
+                hour: 12,
+                minute: 34,
+                second: 56,
+                millis: 789,
+            })
+        );
+        assert_eq!(
+            Timecode::parse(&[0x1a, 0x00, 0x00, 0x00, 0x00]),
+            Err(ParseError::InvalidTimecode)
+        );
+        assert_eq!(
+            Timecode::parse(&[0x00, 0x00, 0x00, 0x00, 0xf0]),
+            Err(ParseError::InvalidTimecode)
+        );
+    }
+
+    #[test]
     fn group_b_is_not_group_a() {
-        // data_group_id 0x20 → management data, sequence B.
         let payload = [
-            0x80, 0xff, 0xf0, //
-            0x80, 0x00, 0x00, 0x00, 0x0a, //
-            0x00, 0x01, 0x00, b'j', b'p', b'n', 0x70, 0x00, 0x00, 0x00,
+            0x80, 0xff, 0xf0, 0x80, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, b'j', b'p', b'n',
+            0x70, 0x00, 0x00, 0x00,
         ];
         let parsed = parse(&payload).expect("parse");
         assert_eq!(parsed.header.group, Group::B);

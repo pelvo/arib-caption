@@ -3,7 +3,7 @@
 //!
 //! This is the seam the whole crate is built around. The decoder produces
 //! [`Caption`] values and nothing else; a renderer consumes them and emits
-//! WebVTT, ASS, or pixels. Ported from libaribcaption's `caption.hpp`, which
+//! `WebVTT`, ASS, or pixels. Ported from libaribcaption's `caption.hpp`, which
 //! keeps the same split.
 //!
 //! Coordinates are in the caption plane the broadcast declared
@@ -14,20 +14,28 @@
 /// Colour with straight (non-premultiplied) alpha.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgba {
+    /// Red channel (`0..=255`).
     pub r: u8,
+    /// Green channel (`0..=255`).
     pub g: u8,
+    /// Blue channel (`0..=255`).
     pub b: u8,
+    /// Alpha channel (`0` = transparent, `255` = opaque).
     pub a: u8,
 }
 
 impl Rgba {
+    /// Fully transparent black (`#00000000`).
     pub const TRANSPARENT: Rgba = Rgba::new(0, 0, 0, 0);
 
+    /// Constructs a straight-alpha RGBA colour.
+    #[must_use]
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
-    /// 0xAARRGGBB, the form the B24 CLUT tables are written in.
+    /// `0xAARRGGBB`, the form the B24 CLUT tables are written in.
+    #[must_use]
     pub const fn from_argb(argb: u32) -> Self {
         Self {
             r: ((argb >> 16) & 0xff) as u8,
@@ -37,6 +45,8 @@ impl Rgba {
         }
     }
 
+    /// Returns `true` when the alpha channel is zero.
+    #[must_use]
     pub const fn is_transparent(&self) -> bool {
         self.a == 0
     }
@@ -81,15 +91,24 @@ pub enum Encoding {
 
 /// Per-character styling flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "fields mirror the four independent ARIB character style flags directly"
+)]
 pub struct CharStyle {
+    /// Bold weight (`CSI MDF`).
     pub bold: bool,
+    /// Italic slant (`CSI MDF`).
     pub italic: bool,
+    /// Underline (`STL` / `SPL`).
     pub underline: bool,
     /// Outlined text (ARIB "ornament" / stroke), drawn in [`CaptionChar::stroke_color`].
     pub stroke: bool,
 }
 
 impl CharStyle {
+    /// Returns `true` when no styling flags are set.
+    #[must_use]
     pub fn is_default(&self) -> bool {
         *self == CharStyle::default()
     }
@@ -97,14 +116,24 @@ impl CharStyle {
 
 /// Which sides of the character cell carry a rule (ARIB enclosure).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "fields represent the four independent cell borders from ARIB HLC"
+)]
 pub struct Enclosure {
+    /// Top border rule.
     pub top: bool,
+    /// Right border rule.
     pub right: bool,
+    /// Bottom border rule.
     pub bottom: bool,
+    /// Left border rule.
     pub left: bool,
 }
 
 impl Enclosure {
+    /// Returns `true` when no border sides are enabled.
+    #[must_use]
     pub fn is_none(&self) -> bool {
         *self == Enclosure::default()
     }
@@ -118,11 +147,13 @@ impl Enclosure {
 /// a table of glyphs seen in the wild.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Drcs {
+    /// Glyph width in pixels.
     pub width: u32,
+    /// Glyph height in pixels.
     pub height: u32,
-    /// Bits per pixel as transmitted (`depth` in the standard is the number of
-    /// distinct levels; `depth_bits` is how many bits each pixel occupies).
+    /// Number of distinct coverage levels in the transmitted glyph.
     pub depth: u32,
+    /// Bits per pixel occupied in [`Self::pixels`].
     pub depth_bits: u32,
     /// The bitmap exactly as transmitted: `depth_bits` per pixel, packed
     /// most-significant-bit first, row-major, with no padding between rows.
@@ -143,20 +174,32 @@ impl Drcs {
     /// Most Japanese DRCS is two-level, where this is 0 or 1 and the glyph is a
     /// stencil. Deeper glyphs use the extra levels as coverage, which a
     /// renderer can draw as partial alpha.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ARIB DRCS coverage levels fit in a single byte"
+    )]
     pub fn level(&self, x: u32, y: u32) -> u8 {
         if x >= self.width || y >= self.height || self.depth_bits == 0 {
             return 0;
         }
-        let bit = (y * self.width + x) * self.depth_bits;
+        let Some(bit) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|px| px.checked_mul(self.depth_bits))
+        else {
+            return 0;
+        };
         let mut value = 0u32;
         for i in 0..self.depth_bits {
-            let at = bit + i;
-            let byte = match self.pixels.get((at / 8) as usize) {
-                Some(&b) => b,
-                None => return 0,
+            let Some(at) = bit.checked_add(i) else {
+                return 0;
+            };
+            let Some(&byte) = self.pixels.get((at / 8) as usize) else {
+                return 0;
             };
             let set = (byte >> (7 - (at % 8))) & 1;
-            value = (value << 1) | set as u32;
+            value = (value << 1) | u32::from(set);
         }
         value as u8
     }
@@ -168,47 +211,87 @@ pub enum CharBody {
     /// An ordinary character. `pua` is the Private Use Area codepoint for ARIB
     /// additional symbols (gaiji): most map into Unicode 5.2, but fonts that
     /// predate it only carry the PUA code, so both are kept.
-    Text { text: String, pua: Option<char> },
+    Text {
+        /// Decoded UTF-8 text for the character cell.
+        text: String,
+        /// Optional Private Use Area alias for ARIB additional symbols.
+        pua: Option<char>,
+    },
     /// A DRCS glyph, keyed into [`Caption::drcs`] by this code.
-    Drcs { code: u32 },
+    Drcs {
+        /// DRCS code key into [`Caption::drcs`].
+        code: u32,
+    },
     /// A DRCS glyph a replacement table resolved to a real character. The code
     /// is kept so a pixel renderer can still draw the original.
-    DrcsReplaced { text: String, code: u32 },
+    DrcsReplaced {
+        /// Replacement text resolved for the glyph.
+        text: String,
+        /// Original DRCS code key into [`Caption::drcs`].
+        code: u32,
+    },
 }
 
 /// One character cell, positioned in the caption plane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptionChar {
+    /// Character payload (Unicode text or DRCS reference).
     pub body: CharBody,
+    /// Left coordinate in caption-plane dots.
     pub x: i32,
+    /// Top coordinate in caption-plane dots.
     pub y: i32,
+    /// Nominal unscaled glyph width in dots.
     pub char_width: i32,
+    /// Nominal unscaled glyph height in dots.
     pub char_height: i32,
+    /// Unscaled horizontal spacing between cells in dots.
     pub char_horizontal_spacing: i32,
+    /// Unscaled vertical spacing between lines in dots.
     pub char_vertical_spacing: i32,
+    /// Horizontal scale factor (`0.5`, `1.0`, or `2.0`).
     pub char_horizontal_scale: f32,
+    /// Vertical scale factor (`0.5`, `1.0`, or `2.0`).
     pub char_vertical_scale: f32,
+    /// Foreground text colour.
     pub text_color: Rgba,
+    /// Cell background fill colour.
     pub back_color: Rgba,
+    /// Outline stroke colour (active when `style.stroke` is set).
     pub stroke_color: Rgba,
+    /// Emphasis and outline flags.
     pub style: CharStyle,
+    /// Cell border enclosure flags.
     pub enclosure: Enclosure,
 }
 
 impl CaptionChar {
     /// Width of the cell including spacing and scaling — what advances the pen.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
+    )]
     pub fn section_width(&self) -> i32 {
         (((self.char_width + self.char_horizontal_spacing) as f32) * self.char_horizontal_scale)
             .floor() as i32
     }
 
     /// Height of the cell including spacing and scaling.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
+    )]
     pub fn section_height(&self) -> i32 {
         (((self.char_height + self.char_vertical_spacing) as f32) * self.char_vertical_scale)
             .floor() as i32
     }
 
     /// The text this cell contributes to a plain-text rendering, if any.
+    #[must_use]
     pub fn text(&self) -> Option<&str> {
         match &self.body {
             CharBody::Text { text, .. } | CharBody::DrcsReplaced { text, .. } => Some(text),
@@ -231,11 +314,17 @@ pub enum WritingMode {
 /// positions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptionRegion {
+    /// Character cells belonging to this region in reading order.
     pub chars: Vec<CaptionChar>,
+    /// Region left coordinate in caption-plane dots.
     pub x: i32,
+    /// Region top coordinate in caption-plane dots.
     pub y: i32,
+    /// Region bounding width in caption-plane dots.
     pub width: i32,
+    /// Region bounding height in caption-plane dots.
     pub height: i32,
+    /// Writing direction of this region.
     pub writing_mode: WritingMode,
     /// Ruby (furigana): half-height text riding above another region. Text
     /// renderers drop these — inlining them corrupts the sentence — while a
@@ -250,27 +339,33 @@ pub enum Duration {
     /// This is the common case, and it is why a renderer cannot emit a cue the
     /// moment it decodes one.
     Indefinite,
+    /// Explicit display duration in milliseconds (`TIME` control).
     Millis(u32),
 }
 
 /// A decoded caption: everything needed to present one screen of text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Caption {
+    /// Whether this came from the caption or superimpose stream.
     pub kind: CaptionKind,
     /// ISO 639-2 code as transmitted, e.g. `*b"jpn"`.
     pub language: [u8; 3],
     /// Plain text of the caption, ruby excluded, lines joined by `\n`.
     pub text: String,
+    /// Positioned character regions in presentation order.
     pub regions: Vec<CaptionRegion>,
     /// DRCS glyphs defined for this caption, keyed by [`CharBody::Drcs::code`].
     pub drcs: std::collections::HashMap<u32, Drcs>,
     /// Presentation timestamp in milliseconds, taken from the PES that carried
     /// it. `None` when the caller had no PTS to give.
     pub pts_ms: Option<i64>,
+    /// Stated or indefinite display duration.
     pub duration: Duration,
     /// Clear whatever is on screen before presenting this one (CS).
     pub clear_screen: bool,
+    /// Declared caption-plane width in dots.
     pub plane_width: i32,
+    /// Declared caption-plane height in dots.
     pub plane_height: i32,
     /// The caption asked for a built-in sound to be played.
     pub builtin_sound: Option<u8>,
@@ -280,11 +375,13 @@ impl Caption {
     /// True when this caption carries nothing to show — a bare clear-screen,
     /// or management data with no statement. Renderers still care: a clear is
     /// how an indefinite caption ends.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
 
     /// The language code as a string, for output formats that want it.
+    #[must_use]
     pub fn language_str(&self) -> String {
         String::from_utf8_lossy(&self.language).into_owned()
     }

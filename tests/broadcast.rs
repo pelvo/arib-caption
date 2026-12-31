@@ -2,7 +2,7 @@
 //!
 //! These were once slices of an off-air recording, which is where every
 //! assumption in this crate first failed: an ISDB PMT does not fit in one TS
-//! packet, and superimpose arrives as private_stream_2 with no PTS. Both were
+//! packet, and superimpose arrives as `private_stream_2` with no PTS. Both were
 //! found that way and both are still asserted here — the streams are now
 //! constructed in `tests/support/` so the crate ships no third-party broadcast
 //! content. What the constructed set does not cover is in the README.
@@ -50,7 +50,7 @@ fn finds_caption_pids_in_the_pmt() {
     let mut scanner = ServiceScanner::new();
     let mut pmt_packets = 0usize;
     for packet in packets(&psi) {
-        let pid = (((packet[1] & 0x1F) as u16) << 8) | packet[2] as u16;
+        let pid = (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2]);
         if pid == fixtures::PMT_PID {
             pmt_packets += 1;
         }
@@ -99,8 +99,6 @@ fn every_caption_pes_parses() {
                 let lang = m.languages[0];
                 assert_eq!(&lang.iso639, b"jpn");
                 assert_eq!(lang.language_id, 1);
-                // Writing format 8 → the 960x540 horizontal plane, which is
-                // what full-seg captions use.
                 assert_eq!(lang.format, 8);
                 assert_eq!(lang.tcs, 0, "JIS coding, not UCS");
             }
@@ -119,8 +117,8 @@ fn every_caption_pes_parses() {
     assert_eq!(statements, fixtures::CAPTION_SCRIPT.len());
 }
 
-/// Superimpose arrives as private_stream_2, which has no PES header extension
-/// and therefore no PTS. Parsing it as private_stream_1 loses the first bytes
+/// Superimpose arrives as `private_stream_2`, which has no PES header extension
+/// and therefore no PTS. Parsing it as `private_stream_1` loses the first bytes
 /// of the data group and the stream reads as empty.
 #[test]
 fn superimpose_is_private_stream_2() {
@@ -165,23 +163,17 @@ fn decodes_captions_to_japanese_text() {
     let first = &captions[0];
     assert_eq!(first.text, "合成字幕の一行目➡");
     assert_eq!(first.language_str(), "jpn");
-    // 960x540 is the plane writing format 8 selects.
     assert_eq!((first.plane_width, first.plane_height), (960, 540));
-    // Every caption in this stream starts by clearing the previous one.
     assert!(first.clear_screen);
     assert_eq!(
         first.pts_ms,
-        Some((fixtures::FIRST_STATEMENT_PTS_90K / 90) as i64)
+        Some((fixtures::FIRST_STATEMENT_PTS_90K / 90).cast_signed())
     );
 
-    // The continuation arrow (➡, U+27A1) is an ARIB additional symbol: it only
-    // decodes if the gaiji table is aligned.
     let arrows = captions.iter().filter(|c| c.text.ends_with('➡')).count();
     assert_eq!(arrows, 9, "lines ending with the continuation arrow");
-    // ⁉ (U+2049) is another, from a different row of the same table.
     assert!(captions.iter().any(|c| c.text.contains('⁉')));
 
-    // Timing: most captions run until the next one, one carries a duration.
     assert_eq!(captions[2].duration, Duration::Millis(2300));
     assert!(
         captions
@@ -191,7 +183,6 @@ fn decodes_captions_to_japanese_text() {
             > 20
     );
 
-    // Ordering is the PES order, and PTS never goes backwards.
     let mut last = i64::MIN;
     for c in &captions {
         let pts = c.pts_ms.expect("caption has a PTS");
@@ -225,7 +216,6 @@ fn ruby_is_placed_but_not_spoken() {
                 "ruby {ruby:?} leaked into the text {:?}",
                 caption.text
             );
-            // Ruby is drawn at half size, which is how it was recognized.
             let ch = &region.chars[0];
             assert!(ch.char_horizontal_scale <= 0.5 || ch.char_width == 18);
         }
@@ -238,7 +228,11 @@ fn ruby_is_placed_but_not_spoken() {
 fn geometry_stays_inside_the_plane() {
     for caption in decode_fixture(Options::default()) {
         for region in &caption.regions {
-            let sum: i32 = region.chars.iter().map(|c| c.section_width()).sum();
+            let sum: i32 = region
+                .chars
+                .iter()
+                .map(arib_caption::CaptionChar::section_width)
+                .sum();
             assert_eq!(region.width, sum, "region width does not match its chars");
             assert!(region.height > 0);
             for ch in &region.chars {
@@ -286,8 +280,6 @@ fn msz_substitution_is_a_rendering_choice() {
 /// look wrong, and it would only show up on screen.
 #[test]
 fn renders_an_ass_script_whose_runs_meet_on_the_grid() {
-    // The option a text track wants and an ASS script does not: half-width
-    // cells are drawn as squeezed fullwidth glyphs, not halfwidth characters.
     let captions = decode_fixture(Options {
         replace_msz_fullwidth_ascii: false,
         ..Options::default()
@@ -310,17 +302,16 @@ fn renders_an_ass_script_whose_runs_meet_on_the_grid() {
     assert!(script.contains("PlayResY: 540"));
     assert!(script.contains(ass::DEFAULT_FONT));
     assert!(script.contains("合成字幕の一行目"));
-    // Half-width is the norm in a Japanese caption, so the squeeze had better
-    // be there.
     assert!(script.contains("\\fscx50"), "no half-width cells rendered");
 
-    // Walk the model the same way the renderer does and check the pen: every
-    // cell starts where the one before it ended.
     let mut mixed_regions = 0usize;
     for caption in &captions {
         for region in &caption.regions {
             let mut pen = region.x;
-            let mut widths = region.chars.iter().map(|c| c.section_width());
+            let mut widths = region
+                .chars
+                .iter()
+                .map(arib_caption::CaptionChar::section_width);
             if let Some(first_width) = widths.next()
                 && widths.any(|w| w != first_width)
             {
@@ -333,12 +324,8 @@ fn renders_an_ass_script_whose_runs_meet_on_the_grid() {
             assert_eq!(pen, region.x + region.width);
         }
     }
-    // Without a region that genuinely mixes cell widths, the pen walk above
-    // only ever advances by a uniform stride and can't catch a run whose
-    // `\fsp` is wrong relative to the run before it.
     assert!(mixed_regions > 0, "no region mixes cell widths");
 
-    // And the events are in order, none of them of zero length.
     let mut last_end: Option<i64> = None;
     for event in &events {
         if let Some(last_end) = last_end {
@@ -381,13 +368,8 @@ fn draws_a_drcs_glyph_that_no_font_has() {
     let glyph = caption.drcs.values().next().unwrap();
     assert_eq!((glyph.width, glyph.height), (36, 36));
     assert_eq!((glyph.depth, glyph.depth_bits), (4, 2));
-    // The key a replacement table would be written against. It is over the
-    // bytes as transmitted, so it must not move when the unpacking changes.
     assert_eq!(glyph.md5, fixtures::DRCS_GLYPH_MD5);
 
-    // An empty first column and ink in the fifth — the case that says the bits
-    // are being read in the right order and from the right end. Every row is
-    // sent twice, which is what the renderer's rectangle merge pays for.
     assert_eq!(glyph.level(0, 0), 0);
     assert_eq!(glyph.level(4, 0), 3, "the left stroke");
     assert_eq!(glyph.level(4, 1), 3, "the row below repeats it");
@@ -395,7 +377,6 @@ fn draws_a_drcs_glyph_that_no_font_has() {
         (0..36).all(|x| glyph.level(x, 0) == glyph.level(x, 1)),
         "rows are sent in pairs"
     );
-    // Only the two extreme levels are used: a stencil sent at 2 bits.
     assert!((0..36).all(|y| (0..36).all(|x| matches!(glyph.level(x, y), 0 | 3))));
 
     let mut line: Timeline<Caption> = Timeline::new();
@@ -408,9 +389,7 @@ fn draws_a_drcs_glyph_that_no_font_has() {
         !script.contains('〓'),
         "the glyph was substituted, not drawn"
     );
-    // Drawn into a 36-wide cell from a 36-wide bitmap, so 1:1.
     assert!(script.contains("\\fscx100\\fscy100"), "{script}");
-    // And the words around it are still words.
     assert!(script.contains("のテスト"), "{script}");
 }
 

@@ -7,7 +7,7 @@
 //! the last one ends when nothing follows — says where the previous one stopped.
 //!
 //! [`Timeline`] holds that one caption back and closes it when the answer
-//! arrives. It is generic over what a renderer keeps: WebVTT keeps text and a
+//! arrives. It is generic over what a renderer keeps: `WebVTT` keeps text and a
 //! position hint, ASS keeps the whole caption. The timing is the same either
 //! way, and having it in two places is how the two would drift apart.
 
@@ -16,8 +16,11 @@ use crate::model::{Caption, Duration};
 /// A renderer's value together with the span it is on screen for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Timed<T> {
+    /// Start timestamp in milliseconds.
     pub start_ms: i64,
+    /// End timestamp in milliseconds.
     pub end_ms: i64,
+    /// Rendered value shown across `start_ms..end_ms`.
     pub value: T,
 }
 
@@ -60,6 +63,8 @@ struct Pending<T> {
 }
 
 impl<T: Clone> Timeline<T> {
+    /// Creates an empty timeline with no open span.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -71,9 +76,6 @@ impl<T: Clone> Timeline<T> {
     /// Returns the span this caption *closed*, which is normally the one before
     /// it.
     pub fn push(&mut self, caption: &Caption, value: Option<T>) -> Option<Timed<T>> {
-        // A caption with no PTS cannot be timed, and must not close anything
-        // either: superimpose arrives that way (private_stream_2 has no PTS)
-        // and it is not part of the subtitle timeline at all.
         let pts = caption.pts_ms?;
 
         let closed = self.close_at(pts);
@@ -81,7 +83,7 @@ impl<T: Clone> Timeline<T> {
             self.pending = Some(Pending {
                 start_ms: pts,
                 end_ms: match caption.duration {
-                    Duration::Millis(ms) => Some(pts + ms as i64),
+                    Duration::Millis(ms) => Some(pts + i64::from(ms)),
                     Duration::Indefinite => None,
                 },
                 value,
@@ -102,6 +104,7 @@ impl<T: Clone> Timeline<T> {
     }
 
     /// The start time of the caption still waiting for its end, if any.
+    #[must_use]
     pub fn open_since(&self) -> Option<i64> {
         self.pending.as_ref().map(|p| p.start_ms)
     }
@@ -112,6 +115,7 @@ impl<T: Clone> Timeline<T> {
     /// This is what a live consumer emits immediately and then supersedes with
     /// the closed span. The alternative — waiting for the real end — is a
     /// subtitle track that runs seconds behind the picture.
+    #[must_use]
     pub fn pending(&self) -> Option<Timed<T>> {
         let pending = self.pending.as_ref()?;
         Some(Timed {
@@ -123,15 +127,10 @@ impl<T: Clone> Timeline<T> {
 
     fn close_at(&mut self, at_ms: i64) -> Option<Timed<T>> {
         let pending = self.pending.take()?;
-        // An explicit duration wins, but never past the caption that replaced
-        // it: a broadcast that says "3 s" and then sends a new line after 1 s
-        // means the new line.
         let end_ms = match pending.end_ms {
             Some(explicit) => explicit.min(at_ms),
             None => at_ms,
         };
-        // Guard against a PTS that did not advance: a zero-length span is
-        // invisible and some players reject it.
         let end_ms = end_ms.max(pending.start_ms + 1);
         Some(Timed {
             start_ms: pending.start_ms,
@@ -150,10 +149,8 @@ impl<T: Clone> Timeline<T> {
 /// player uses, which for a transport stream is the earliest PTS in it.
 ///
 /// `anchor_ms` is that value; [`rebase`] applies it.
+#[must_use]
 pub fn rebase(pts_ms: i64, anchor_ms: i64) -> i64 {
-    // PTS is 33 bits at 90 kHz, so it wraps every ~26.5 hours. A recording that
-    // crosses the wrap has captions numerically *before* its own start; the
-    // only reading that makes sense is that the clock went round once.
     const WRAP_MS: i64 = (1 << 33) / 90;
     let t = pts_ms - anchor_ms;
     if t < -WRAP_MS / 2 { t + WRAP_MS } else { t }
@@ -216,10 +213,9 @@ mod tests {
     #[test]
     fn a_recording_that_crosses_the_pts_wrap_stays_monotonic() {
         const WRAP_MS: i64 = (1 << 33) / 90;
-        let anchor = WRAP_MS - 10_000; // ten seconds before the clock goes round
+        let anchor = WRAP_MS - 10_000;
         assert_eq!(rebase(anchor, anchor), 0);
         assert_eq!(rebase(WRAP_MS - 1_000, anchor), 9_000);
-        // The same instant expressed after the wrap: 1 s past it is 11 s in.
         assert_eq!(rebase(1_000, anchor), 11_000);
     }
 }

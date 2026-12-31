@@ -172,9 +172,9 @@ pub fn preamble() -> Vec<u8> {
     body
 }
 
-/// CRC_16 (ARIB STD-B24 part 3 section 9.3, and the same convention as the
+/// `CRC_16` (ARIB STD-B24 part 3 section 9.3, and the same convention as the
 /// PSI table CRC in `ts::mpeg_crc32`, at half the width): CCITT polynomial
-/// 0x1021, initial value 0, no reflection, no final XOR. Every data group
+/// `0x1021`, initial value `0`, no reflection, no final XOR. Every data group
 /// ends with two bytes of this, computed over the data group's own bytes —
 /// `data_group_id` through the end of `data_group_data_byte` — and appended
 /// big-endian. It is not covered by `data_group_size`, so a decoder that
@@ -184,7 +184,7 @@ pub fn preamble() -> Vec<u8> {
 pub fn crc16(bytes: &[u8]) -> u16 {
     let mut crc: u16 = 0x0000;
     for &byte in bytes {
-        crc ^= (byte as u16) << 8;
+        crc ^= u16::from(byte) << 8;
         for _ in 0..8 {
             crc = if crc & 0x8000 != 0 {
                 (crc << 1) ^ 0x1021
@@ -198,8 +198,10 @@ pub fn crc16(bytes: &[u8]) -> u16 {
 
 /// A 24-bit big-endian length, as the data unit loop and data units use.
 pub fn be24(value: usize) -> [u8; 3] {
+    let value = u32::try_from(value).expect("length fits in u32");
     assert!(value <= 0xFF_FFFF, "length overflows 24 bits");
-    [(value >> 16) as u8, (value >> 8) as u8, value as u8]
+    let bytes = value.to_be_bytes();
+    [bytes[1], bytes[2], bytes[3]]
 }
 
 /// One data unit: the 0x1F separator, its parameter, a 24-bit length, the body.
@@ -211,7 +213,7 @@ pub fn data_unit(parameter: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// A PES payload: `data_identifier`, `private_stream_id`, an empty PES data
-/// packet header, then the data group header, body, and its CRC_16.
+/// packet header, then the data group header, body, and its `CRC_16`.
 ///
 /// `data_group_id` is 0 for management data and the language id for statement
 /// data; bit 5 selects the interleaved sequence, so 0x20 is that same group in
@@ -221,18 +223,12 @@ pub fn data_group(data_identifier: u8, data_group_id: u8, body: &[u8]) -> Vec<u8
         matches!(data_identifier, 0x80 | 0x81),
         "data_identifier is 0x80 (caption) or 0x81 (superimpose)"
     );
-    assert!(body.len() <= 0xFFFF, "data group size overflows");
-    let mut group = vec![data_group_id << 2]; // data_group_id, version 0
-    group.push(0x00); // data_group_link_number
-    group.push(0x00); // last_data_group_link_number
-    group.push((body.len() >> 8) as u8);
-    group.push((body.len() & 0xFF) as u8);
+    let body_len = u16::try_from(body.len()).expect("data group size fits in u16");
+    let mut group = vec![data_group_id << 2, 0x00, 0x00];
+    group.extend_from_slice(&body_len.to_be_bytes());
     group.extend_from_slice(body);
-    // CRC_16 covers everything above (not `data_group_size`'s own count, but
-    // the bytes it describes) and is appended after them, outside the size.
     let crc = crc16(&group);
-    group.push((crc >> 8) as u8);
-    group.push((crc & 0xFF) as u8);
+    group.extend_from_slice(&crc.to_be_bytes());
 
     let mut payload = vec![data_identifier, 0xFF, 0xF0];
     payload.extend_from_slice(&group);
@@ -241,7 +237,7 @@ pub fn data_group(data_identifier: u8, data_group_id: u8, body: &[u8]) -> Vec<u8
 
 /// Statement data: TMD free, then the data unit loop.
 pub fn statement_payload(data_identifier: u8, data_group_id: u8, units: &[u8]) -> Vec<u8> {
-    let mut body = vec![0x00]; // TMD free — timing comes from the PES PTS
+    let mut body = vec![0x00];
     body.extend_from_slice(&be24(units.len()));
     body.extend_from_slice(units);
     data_group(data_identifier, data_group_id, &body)
@@ -251,16 +247,16 @@ pub fn statement_payload(data_identifier: u8, data_group_id: u8, units: &[u8]) -
 pub fn management_payload(data_identifier: u8, group_b: bool, writing_format: u8) -> Vec<u8> {
     assert!(writing_format < 0x10, "writing format is 4-bit");
     let body = [
-        0x00, // TMD free
-        0x01, // one language
-        0x00, // language_tag 0 → language_id 1, DMF 0
+        0x00,
+        0x01,
+        0x00,
         b'j',
         b'p',
         b'n',
-        writing_format << 4, // writing format, TCS 0 (JIS coding), roll-up 0
+        writing_format << 4,
         0x00,
         0x00,
-        0x00, // empty data unit loop
+        0x00,
     ];
     data_group(data_identifier, if group_b { 0x20 } else { 0x00 }, &body)
 }
@@ -319,12 +315,12 @@ pub fn drcs_unit_body(character_code: u16, width: u8, height: u8, levels: &[u8])
         "one level per pixel"
     );
     let mut body = vec![
-        0x01, // number_of_code
+        0x01,
         (character_code >> 8) as u8,
         (character_code & 0xFF) as u8,
-        0x01, // number_of_font
-        0x00, // font_id 0, mode 0 → a bitmap follows
-        0x02, // depth — the field carries depth - 2, so this is 4 levels
+        0x01,
+        0x00,
+        0x02,
         width,
         height,
     ];
