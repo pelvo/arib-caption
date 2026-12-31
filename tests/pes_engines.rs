@@ -2,7 +2,7 @@
 
 mod support;
 
-use arib_caption::ts::{pes_pts_ms, PesAssembler, PesPacket, TS_PACKET_SIZE};
+use arib_caption::ts::{PesAssembler, PesPacket, TS_PACKET_SIZE, pes_pts_ms};
 use support::fixtures;
 
 const CAPTION_PID: u16 = 0x0130;
@@ -47,15 +47,19 @@ fn assert_transport_damage_drops_in_progress(mark_damage: fn(&mut [u8; TS_PACKET
     let new_body = [0x80, 0xFF, 0xF0, 0x22];
     let mut assembler = PesAssembler::new(CAPTION_PID);
 
-    assert!(assembler
-        .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
+            .is_none()
+    );
     let mut damaged_tail = ts_packet(CAPTION_PID, false, 1, &old_pes[184..]);
     mark_damage(&mut damaged_tail);
     assert!(assembler.push(&damaged_tail).is_none());
-    assert!(assembler
-        .push(&ts_packet(CAPTION_PID, false, 2, &old_pes[184..]))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(CAPTION_PID, false, 2, &old_pes[184..]))
+            .is_none()
+    );
     assert!(assembler.flush().is_none());
 
     let completed = assembler
@@ -88,9 +92,11 @@ fn reassembles_one_pes_with_pts() {
 #[test]
 fn ignores_other_pids() {
     let mut assembler = PesAssembler::new(0x130);
-    assert!(assembler
-        .push(&ts_packet(0x100, true, 0, &pes(&[0x80, 0xFF, 0xF0], 0),))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(0x100, true, 0, &pes(&[0x80, 0xFF, 0xF0], 0),))
+            .is_none()
+    );
 }
 
 #[test]
@@ -122,9 +128,11 @@ fn a_gap_at_fresh_pusi_discards_the_truncated_prior_pes() {
     let new_body = [0x80, 0xFF, 0xF0, 0x22];
     let mut assembler = PesAssembler::new(CAPTION_PID);
 
-    assert!(assembler
-        .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
-        .is_none());
+    assert!(
+        assembler
+            .push(&ts_packet(CAPTION_PID, true, 0, &old_pes[..184]))
+            .is_none()
+    );
     let completed = assembler
         .push(&ts_packet(CAPTION_PID, true, 2, &pes(&new_body, 180_000)))
         .expect("fresh PES completes");

@@ -17,11 +17,11 @@
 
 use std::collections::HashMap;
 
-use crate::b24::charset::{self, SizeContext, GETA};
+use crate::b24::DEFAULT_MACROS;
+use crate::b24::charset::{self, GETA, SizeContext};
 use crate::b24::codesets::{self, Codeset, GraphicSet};
 use crate::b24::controls::{c0, c1, csi, esc};
 use crate::b24::tables::CLUT;
-use crate::b24::DEFAULT_MACROS;
 use crate::model::{
     Caption, CaptionChar, CaptionKind, CaptionRegion, CharBody, CharStyle, Drcs, Duration,
     Enclosure, Encoding, Profile, Rgba, WritingMode,
@@ -779,13 +779,12 @@ impl Decoder {
         let f = *data.get(offset)?;
         match f {
             csi::SWF => {
-                if param_count == 1 {
-                    if let Ok(swf) = u8::try_from(param1) {
-                        if writing_mode_for_swf(swf).is_some() {
-                            self.swf = swf;
-                            self.reset_writing_format();
-                        }
-                    }
+                if param_count == 1
+                    && let Ok(swf) = u8::try_from(param1)
+                    && writing_mode_for_swf(swf).is_some()
+                {
+                    self.swf = swf;
+                    self.reset_writing_format();
                 }
             }
             csi::SDF => {

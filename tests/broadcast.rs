@@ -321,10 +321,10 @@ fn renders_an_ass_script_whose_runs_meet_on_the_grid() {
         for region in &caption.regions {
             let mut pen = region.x;
             let mut widths = region.chars.iter().map(|c| c.section_width());
-            if let Some(first_width) = widths.next() {
-                if widths.any(|w| w != first_width) {
-                    mixed_regions += 1;
-                }
+            if let Some(first_width) = widths.next()
+                && widths.any(|w| w != first_width)
+            {
+                mixed_regions += 1;
             }
             for ch in &region.chars {
                 assert_eq!(ch.x, pen, "cell out of step in region at {}", region.y);

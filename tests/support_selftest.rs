@@ -11,7 +11,7 @@ use arib_caption::ts::{
     CaptionStream, PacketSplitter, PesAssembler, ServiceScanner, TS_PACKET_SIZE,
 };
 use support::ts::{
-    caption_pes, pat_section, pmt_section, superimpose_pes, ElementaryStream, TsWriter,
+    ElementaryStream, TsWriter, caption_pes, pat_section, pmt_section, superimpose_pes,
 };
 
 fn packets(bytes: &[u8]) -> Vec<[u8; TS_PACKET_SIZE]> {
@@ -366,10 +366,10 @@ fn the_drcs_unit_defines_a_glyph_the_statement_can_draw() {
     let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
     let mut caption = None;
     for packet in packets(&bytes) {
-        if let Some(pes) = assembler.push(&packet) {
-            if let Some(c) = decoder.decode(&pes.payload, pes.pts_ms()).expect("decodes") {
-                caption = Some(c);
-            }
+        if let Some(pes) = assembler.push(&packet)
+            && let Some(c) = decoder.decode(&pes.payload, pes.pts_ms()).expect("decodes")
+        {
+            caption = Some(c);
         }
     }
     let caption = caption.expect("the statement PES produced a caption");

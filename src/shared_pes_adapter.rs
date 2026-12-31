@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 
 use tuner_codec::pes::{
-    parse_packetized_elementary_stream, ticks_to_ms, transport_stream_packet_view,
     PacketizedElementaryStream, PacketizedElementaryStreamAssembler,
+    parse_packetized_elementary_stream, ticks_to_ms, transport_stream_packet_view,
 };
 use tuner_codec::ts::TransportStreamPacket;
 
@@ -75,10 +75,10 @@ impl PesAssembler {
     }
 
     fn queue_flushed(&mut self) {
-        if let Ok(Some(completed)) = self.inner.flush() {
-            if let Some(packet) = into_public(completed) {
-                self.pending.push_back(packet);
-            }
+        if let Ok(Some(completed)) = self.inner.flush()
+            && let Some(packet) = into_public(completed)
+        {
+            self.pending.push_back(packet);
         }
     }
 }

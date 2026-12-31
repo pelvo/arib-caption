@@ -120,16 +120,16 @@ pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> 
                 return from_table(&tables::KANJI_SYMBOLS_HALFWIDTH, (ku * 94 + ten) as usize);
             }
             let mut resolved = euc_jp_plane1(ku, ten);
-            if size.ascii() {
-                if let Some(c) = resolved.text.chars().next() {
-                    let cp = c as u32;
-                    // Ideographic space and fullwidth ASCII have exact
-                    // halfwidth counterparts a fixed offset away.
-                    if cp == 0x3000 || (0xff01..=0xff5e).contains(&cp) {
-                        if let Some(half) = char::from_u32((cp & 0xff) + 0x20) {
-                            resolved.text = half.into();
-                        }
-                    }
+            if size.ascii()
+                && let Some(c) = resolved.text.chars().next()
+            {
+                let cp = c as u32;
+                // Ideographic space and fullwidth ASCII have exact
+                // halfwidth counterparts a fixed offset away.
+                if (cp == 0x3000 || (0xff01..=0xff5e).contains(&cp))
+                    && let Some(half) = char::from_u32((cp & 0xff) + 0x20)
+                {
+                    resolved.text = half.into();
                 }
             }
             resolved

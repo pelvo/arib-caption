@@ -156,11 +156,7 @@ pub fn rebase(pts_ms: i64, anchor_ms: i64) -> i64 {
     // only reading that makes sense is that the clock went round once.
     const WRAP_MS: i64 = (1 << 33) / 90;
     let t = pts_ms - anchor_ms;
-    if t < -WRAP_MS / 2 {
-        t + WRAP_MS
-    } else {
-        t
-    }
+    if t < -WRAP_MS / 2 { t + WRAP_MS } else { t }
 }
 
 #[cfg(test)]

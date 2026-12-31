@@ -390,18 +390,17 @@ fn cues(pid: Option<u16>, regions: bool) {
     };
 
     for_each_caption(pid, Options::default(), |caption| {
-        if regions {
-            if let Some(pts) = caption.pts_ms {
-                if !caption.is_empty() {
-                    recent.push_back((pts, json::caption(&caption)));
-                    // Two is all the protocol needs — a cue is emitted open at
-                    // the caption that opened it and closed at the next one —
-                    // and a handful covers a decoder that emits several before
-                    // anything closes.
-                    while recent.len() > 8 {
-                        recent.pop_front();
-                    }
-                }
+        if regions
+            && let Some(pts) = caption.pts_ms
+            && !caption.is_empty()
+        {
+            recent.push_back((pts, json::caption(&caption)));
+            // Two is all the protocol needs — a cue is emitted open at
+            // the caption that opened it and closed at the next one —
+            // and a handful covers a decoder that emits several before
+            // anything closes.
+            while recent.len() > 8 {
+                recent.pop_front();
             }
         }
         if let Some(cue) = stream.push(&caption) {
@@ -668,10 +667,10 @@ fn for_each_pes(pid: Option<u16>, mut f: impl FnMut(&PesPacket) -> bool) -> Opti
         }
     });
 
-    if let Some(asm) = assembler.as_mut() {
-        if let Some(pes_packet) = asm.flush() {
-            f(&pes_packet);
-        }
+    if let Some(asm) = assembler.as_mut()
+        && let Some(pes_packet) = asm.flush()
+    {
+        f(&pes_packet);
     }
     if !found_any {
         eprintln!("arib-caption: no caption stream found (try --pid)");

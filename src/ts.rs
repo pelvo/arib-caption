@@ -16,7 +16,7 @@ use tuner_codec::pes::transport_stream_packet_view;
 pub const TS_PACKET_SIZE: usize = 188;
 pub(crate) const SYNC_BYTE: u8 = 0x47;
 
-pub use crate::shared_pes_adapter::{pes_pts_ms, PesAssembler, PesPacket};
+pub use crate::shared_pes_adapter::{PesAssembler, PesPacket, pes_pts_ms};
 
 /// A caption-carrying elementary stream found in the PMT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
