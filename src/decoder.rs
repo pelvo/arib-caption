@@ -447,13 +447,12 @@ impl Decoder {
         self.pos_inited = false;
         self.pos_x = 0;
         self.pos_y = 0;
-        if self.encoding == Encoding::Latin {
-            self.char_h_scale = CharScale::Half;
-            self.char_v_scale = CharScale::Normal;
+        self.char_h_scale = if self.encoding == Encoding::Latin {
+            CharScale::Half
         } else {
-            self.char_h_scale = CharScale::Normal;
-            self.char_v_scale = CharScale::Normal;
-        }
+            CharScale::Normal
+        };
+        self.char_v_scale = CharScale::Normal;
         self.style = CharStyle::default();
         self.stroke_color = Rgba::TRANSPARENT;
         self.enclosure = Enclosure::default();
