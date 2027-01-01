@@ -180,22 +180,34 @@ struct InkScratch {
     runs: [SmallBuf<(u32, u32, u32), INLINE_OPEN_RUNS>; 2],
 }
 
+const MAX_PREALLOCATED_ASS_CAPACITY: usize = 4 * 1024 * 1024;
+const MAX_ESTIMATED_DRCS_PIXEL_BYTES: usize = 512;
+
 fn estimate_ass_capacity(captions: &[Timed<Caption>], options: &Options) -> usize {
-    let mut cap = 512 + options.font.len();
+    let mut cap = 512usize.saturating_add(options.font.len());
     for timed in captions {
         for region in &timed.value.regions {
-            cap = cap.saturating_add(256 + region.chars.len() * 24);
+            cap = cap
+                .saturating_add(256)
+                .saturating_add(region.chars.len().saturating_mul(24));
             for ch in &region.chars {
                 if let CharBody::Drcs { code } = ch.body
                     && let Some(glyph) = timed.value.drcs.get(&code)
+                    && glyph.width > 0
+                    && glyph.height > 0
+                    && !glyph.pixels.is_empty()
                 {
-                    let pixels = (glyph.width as usize).saturating_mul(glyph.height as usize);
-                    cap = cap.saturating_add(160 + pixels.saturating_mul(6));
+                    cap = cap
+                        .saturating_add(160)
+                        .saturating_add(glyph.pixels.len().min(MAX_ESTIMATED_DRCS_PIXEL_BYTES));
                 }
+            }
+            if cap >= MAX_PREALLOCATED_ASS_CAPACITY {
+                return MAX_PREALLOCATED_ASS_CAPACITY;
             }
         }
     }
-    cap
+    cap.min(MAX_PREALLOCATED_ASS_CAPACITY)
 }
 
 /// A whole ASS script: the header plus every caption. For a recording sidecar,
@@ -1184,5 +1196,51 @@ mod tests {
         ink_into(&stencil(), 1, &mut scratch);
         assert!(!scratch.done.spilled);
         assert_eq!(scratch.done.as_slice(), &[(0, 0, 4, 1), (1, 1, 2, 3)]);
+    }
+
+    #[test]
+    fn estimate_ass_capacity_is_bounded_for_repetitive_and_malformed_drcs() {
+        let mut drcs_char = cell(0, 0, "");
+        drcs_char.body = CharBody::Drcs { code: 0x4121 };
+
+        let huge_empty = Drcs {
+            width: 255,
+            height: 255,
+            depth: 2,
+            depth_bits: 1,
+            pixels: vec![0; (255 * 255usize).div_ceil(8)],
+            md5: "empty255".into(),
+            alternative: None,
+        };
+        let mut repeated = caption_of(vec![drcs_char.clone(); 50_000]);
+        repeated.drcs.insert(0x4121, huge_empty);
+        let timed_repeated = [Timed {
+            start_ms: 0,
+            end_ms: 1000,
+            value: repeated,
+        }];
+        let estimate = estimate_ass_capacity(&timed_repeated, &Options::default());
+        assert!(estimate <= MAX_PREALLOCATED_ASS_CAPACITY);
+        assert!(to_file(&timed_repeated, &Options::default()).contains("[Events]"));
+
+        let overflow_dims = Drcs {
+            width: u32::MAX,
+            height: u32::MAX,
+            depth: 2,
+            depth_bits: 1,
+            pixels: Vec::new(),
+            md5: "overflow".into(),
+            alternative: None,
+        };
+        let mut overflow_caption = caption_of(vec![drcs_char]);
+        overflow_caption.drcs.insert(0x4121, overflow_dims);
+        let timed_overflow = [Timed {
+            start_ms: 0,
+            end_ms: 1000,
+            value: overflow_caption,
+        }];
+        let overflow_estimate = estimate_ass_capacity(&timed_overflow, &Options::default());
+        assert!(overflow_estimate < 4096);
+        assert!(to_file(&timed_overflow, &Options::default()).contains("[Events]"));
     }
 }
