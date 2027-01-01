@@ -24,8 +24,10 @@
 //! With no `--pid` the caption PID comes from the PMT: it differs per service,
 //! and the superimpose stream looks identical apart from its component tag.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
+use std::str::FromStr;
 
 use arib_caption::model::{Caption, CaptionKind, Duration};
 use arib_caption::pes::{self, DataGroup, DataUnitKind};
@@ -64,7 +66,7 @@ fn main() {
                 i += 2;
             }
             "--anchor" => {
-                let Some(v) = args.get(i + 1).and_then(|v| Anchor::parse(v)) else {
+                let Some(v) = args.get(i + 1).and_then(|v| v.parse::<Anchor>().ok()) else {
                     fail("--anchor wants auto, caption, raw, or a number of milliseconds");
                 };
                 anchor = v;
@@ -154,16 +156,20 @@ enum Anchor {
     Fixed(i64),
 }
 
-impl Anchor {
-    fn parse(s: &str) -> Option<Anchor> {
+impl FromStr for Anchor {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "auto" => Some(Anchor::Auto),
-            "caption" => Some(Anchor::Caption),
-            "raw" | "none" => Some(Anchor::Raw),
-            other => other.parse().ok().map(Anchor::Fixed),
+            "auto" => Ok(Anchor::Auto),
+            "caption" => Ok(Anchor::Caption),
+            "raw" | "none" => Ok(Anchor::Raw),
+            other => other.parse().map(Anchor::Fixed),
         }
     }
+}
 
+impl Anchor {
     fn resolve(self, media_pts: Option<i64>, first_caption: Option<i64>) -> i64 {
         match self {
             Anchor::Auto => media_pts.or(first_caption).unwrap_or(0),
@@ -386,7 +392,7 @@ fn cues(pid: Option<u16>, regions: bool) -> io::Result<()> {
 fn drcs(pid: Option<u16>) -> io::Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut write_error: Option<io::Error> = None;
 
     for_each_caption(pid, Options::default(), |caption| {
@@ -394,7 +400,7 @@ fn drcs(pid: Option<u16>) -> io::Result<()> {
             if seen.contains(&glyph.md5) {
                 continue;
             }
-            seen.push(glyph.md5.clone());
+            seen.insert(glyph.md5.clone());
             if let Err(error) = writeln!(
                 out,
                 "md5={} {}x{} depth={} ({} bpp){}",
@@ -543,29 +549,37 @@ fn dump(pid: Option<u16>, limit: Option<usize>) -> io::Result<()> {
 }
 
 fn units(iter: pes::DataUnits<'_>) -> String {
-    let mut parts = Vec::new();
+    let mut out = String::new();
     for unit in iter {
+        if !out.is_empty() {
+            out.push(',');
+        }
         match unit {
             Ok(u) => {
                 let name = match u.kind {
-                    DataUnitKind::StatementBody => "body".to_string(),
-                    DataUnitKind::Drcs1 => "drcs1".to_string(),
-                    DataUnitKind::Drcs2 => "drcs2".to_string(),
-                    DataUnitKind::Bitmap => "bitmap".to_string(),
-                    DataUnitKind::ColorMap => "colormap".to_string(),
-                    DataUnitKind::GeometricShape => "geometric".to_string(),
-                    DataUnitKind::AdditionalSound => "sound".to_string(),
-                    DataUnitKind::Unknown(p) => format!("unknown(0x{p:02x})"),
+                    DataUnitKind::StatementBody => "body",
+                    DataUnitKind::Drcs1 => "drcs1",
+                    DataUnitKind::Drcs2 => "drcs2",
+                    DataUnitKind::Bitmap => "bitmap",
+                    DataUnitKind::ColorMap => "colormap",
+                    DataUnitKind::GeometricShape => "geometric",
+                    DataUnitKind::AdditionalSound => "sound",
+                    DataUnitKind::Unknown(p) => {
+                        let _ = write!(out, "unknown(0x{p:02x})({})", u.bytes.len());
+                        continue;
+                    }
                 };
-                parts.push(format!("{name}({})", u.bytes.len()));
+                let _ = write!(out, "{name}({})", u.bytes.len());
             }
-            Err(e) => parts.push(format!("!{e}")),
+            Err(e) => {
+                let _ = write!(out, "!{e}");
+            }
         }
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         "units=-".into()
     } else {
-        format!("units={}", parts.join(","))
+        format!("units={out}")
     }
 }
 

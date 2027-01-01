@@ -147,20 +147,37 @@ const BOTTOM_LINE: &str = "line:94%";
 /// `HH:MM:SS.mmm`, the only timestamp form `WebVTT` accepts for hours.
 #[must_use]
 pub fn timestamp(ms: i64) -> String {
+    let mut out = String::with_capacity(12);
+    write_timestamp(&mut out, ms);
+    out
+}
+
+fn write_timestamp(out: &mut String, ms: i64) {
     let ms = ms.max(0);
-    format!(
+    let _ = write!(
+        out,
         "{:02}:{:02}:{:02}.{:03}",
         ms / 3_600_000,
         (ms / 60_000) % 60,
         (ms / 1000) % 60,
         ms % 1000
-    )
+    );
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn write_escaped(out: &mut String, text: &str) {
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        let replacement = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        out.push_str(replacement);
+        start = index + ch.len_utf8();
+    }
+    out.push_str(&text[start..]);
 }
 
 impl Cue {
@@ -168,20 +185,23 @@ impl Cue {
     #[must_use]
     pub fn to_block(&self) -> String {
         let mut out = String::new();
-        let _ = write!(
-            out,
-            "{} --> {}",
-            timestamp(self.start_ms),
-            timestamp(self.end_ms)
-        );
-        if self.top {
-            out.push_str(" line:1");
-        } else {
-            let _ = write!(out, " {BOTTOM_LINE}");
-        }
-        out.push('\n');
-        let _ = writeln!(out, "{}", escape(&self.text));
+        self.write_block(&mut out);
         out
+    }
+
+    fn write_block(&self, out: &mut String) {
+        write_timestamp(out, self.start_ms);
+        out.push_str(" --> ");
+        write_timestamp(out, self.end_ms);
+        if self.top {
+            out.push_str(" line:1\n");
+        } else {
+            out.push(' ');
+            out.push_str(BOTTOM_LINE);
+            out.push('\n');
+        }
+        write_escaped(out, &self.text);
+        out.push('\n');
     }
 }
 
@@ -191,7 +211,7 @@ impl Cue {
 pub fn to_file(cues: &[Cue]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for cue in cues {
-        out.push_str(&cue.to_block());
+        cue.write_block(&mut out);
         out.push('\n');
     }
     out
@@ -210,7 +230,7 @@ pub fn to_file(cues: &[Cue]) -> String {
 pub fn to_segment(cues: &[Cue]) -> String {
     let mut out = String::from("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n");
     for cue in cues {
-        out.push_str(&cue.to_block());
+        cue.write_block(&mut out);
         out.push('\n');
     }
     out

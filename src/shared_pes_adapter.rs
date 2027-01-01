@@ -7,7 +7,6 @@ use tuner_codec::pes::{
     PacketizedElementaryStreamError, parse_packetized_elementary_stream, ticks_to_ms,
     transport_stream_packet_view,
 };
-use tuner_codec::ts::TransportStreamPacket;
 
 /// A reassembled PES packet from one PID.
 #[derive(Clone, Debug)]
@@ -69,13 +68,13 @@ impl PesAssembler {
 
     /// Push one TS packet. Packets for other PIDs are ignored.
     pub fn push(&mut self, packet: &[u8]) -> Option<PesPacket> {
-        let packet = TransportStreamPacket::parse(packet).ok()?;
+        let packet = transport_stream_packet_view(packet)?;
         if packet.packet_identifier != self.pid || !packet.has_payload || packet.payload.is_empty()
         {
             return None;
         }
 
-        match self.inner.append(&packet) {
+        match self.inner.append_view(packet) {
             Ok(completed) => {
                 self.pending
                     .extend(completed.into_iter().filter_map(into_public));
