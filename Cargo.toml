@@ -23,7 +23,7 @@ path = "src/bin/arib-caption.rs"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 encoding_rs = "0.8"
 md5 = "0.8"
-tuner-codec = { git = "https://github.com/pelvo/tuner-codec.git", rev = "07a98611b5b1a98bf6cfbf628ec97bfe33532f80" }
+tuner-codec = { git = "https://github.com/pelvo/tuner-codec.git", rev = "d06b583b4a9c67a0e0cf225701fad29b14a89513" }
 
 [lints.rust]
 ambiguous_negative_literals = "warn"

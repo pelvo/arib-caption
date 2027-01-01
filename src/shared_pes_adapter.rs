@@ -21,6 +21,7 @@ pub struct PesPacket {
 impl PesPacket {
     /// PTS in milliseconds.
     #[must_use]
+    #[inline]
     pub fn pts_ms(&self) -> Option<i64> {
         self.pts_90k
             .and_then(|pts| i64::try_from(ticks_to_ms(pts)).ok())
@@ -67,6 +68,7 @@ impl PesAssembler {
     }
 
     /// Push one TS packet. Packets for other PIDs are ignored.
+    #[optimize(speed)]
     pub fn push(&mut self, packet: &[u8]) -> Option<PesPacket> {
         let packet = transport_stream_packet_view(packet)?;
         if packet.packet_identifier != self.pid || !packet.has_payload || packet.payload.is_empty()
@@ -74,17 +76,23 @@ impl PesAssembler {
             return None;
         }
 
-        match self.inner.append_view(packet) {
-            Ok(completed) => {
-                self.pending
-                    .extend(completed.into_iter().filter_map(into_public));
+        let mut immediate = None;
+        let pending = &mut self.pending;
+        let result = self.inner.append_view_with(packet, |completed| {
+            if let Some(pes) = into_public(completed) {
+                if pending.is_empty() && immediate.is_none() {
+                    immediate = Some(pes);
+                } else {
+                    pending.push_back(pes);
+                }
             }
-            Err(error) => {
-                self.last_error = Some(error);
-            }
-        }
+        });
         self.discontinuities = self.inner.continuity_drop_count();
-        self.pending.pop_front()
+        if let Err(error) = result {
+            std::hint::cold_path();
+            self.last_error = Some(error);
+        }
+        immediate.or_else(|| self.pending.pop_front())
     }
 
     /// Finish the PES currently under assembly, if any.
@@ -108,6 +116,7 @@ impl PesAssembler {
     }
 }
 
+#[inline]
 fn into_public(packet: PacketizedElementaryStream) -> Option<PesPacket> {
     matches!(packet.stream_identifier, 0xBD | 0xBF).then_some(PesPacket {
         pts_90k: packet.presentation_timestamp_90khz,
@@ -118,6 +127,8 @@ fn into_public(packet: PacketizedElementaryStream) -> Option<PesPacket> {
 /// The presentation timestamp of an audio or video PES unit start, in
 /// milliseconds.
 #[must_use]
+#[inline]
+#[optimize(speed)]
 pub fn pes_pts_ms(packet: &[u8]) -> Option<i64> {
     let packet = transport_stream_packet_view(packet)?;
     if packet.transport_error_indicator

@@ -42,6 +42,7 @@ use std::fmt::Write as _;
 
 use crate::model::{Caption, CaptionChar, CaptionRegion, CharBody, Drcs, Rgba};
 use crate::render::timeline::Timed;
+use crate::render::{push_two_digits, push_u32, push_u64};
 
 /// The font a script names when nothing else is asked for.
 ///
@@ -108,6 +109,107 @@ impl Default for Options {
     }
 }
 
+const INLINE_DONE_RECTS: usize = 128;
+const INLINE_OPEN_RUNS: usize = 32;
+const MAX_EXACT_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
+struct SmallBuf<T: Copy + Default, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    spill: Vec<T>,
+    spilled: bool,
+}
+
+impl<T: Copy + Default, const N: usize> Default for SmallBuf<T, N> {
+    fn default() -> Self {
+        Self {
+            inline: [T::default(); N],
+            len: 0,
+            spill: Vec::new(),
+            spilled: false,
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+        self.spilled = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn as_slice(&self) -> &[T] {
+        if self.spilled {
+            &self.spill
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.spilled {
+            &mut self.spill
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        if self.spilled {
+            self.spill.push(value);
+        } else if self.len < N {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.spill.clear();
+            self.spill.reserve(N + 1);
+            self.spill.extend_from_slice(&self.inline);
+            self.spill.push(value);
+            self.spilled = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct InkScratch {
+    done: SmallBuf<(u32, u32, u32, u32), INLINE_DONE_RECTS>,
+    runs: [SmallBuf<(u32, u32, u32), INLINE_OPEN_RUNS>; 2],
+}
+
+const MAX_PREALLOCATED_ASS_CAPACITY: usize = 4 * 1024 * 1024;
+const MAX_ESTIMATED_DRCS_PIXEL_BYTES: usize = 512;
+
+fn estimate_ass_capacity(captions: &[Timed<Caption>], options: &Options) -> usize {
+    let mut cap = 512usize.saturating_add(options.font.len());
+    for timed in captions {
+        for region in &timed.value.regions {
+            cap = cap
+                .saturating_add(256)
+                .saturating_add(region.chars.len().saturating_mul(24));
+            for ch in &region.chars {
+                if let CharBody::Drcs { code } = ch.body
+                    && let Some(glyph) = timed.value.drcs.get(&code)
+                    && glyph.width > 0
+                    && glyph.height > 0
+                    && !glyph.pixels.is_empty()
+                {
+                    cap = cap
+                        .saturating_add(160)
+                        .saturating_add(glyph.pixels.len().min(MAX_ESTIMATED_DRCS_PIXEL_BYTES));
+                }
+            }
+            if cap >= MAX_PREALLOCATED_ASS_CAPACITY {
+                return MAX_PREALLOCATED_ASS_CAPACITY;
+            }
+        }
+    }
+    cap.min(MAX_PREALLOCATED_ASS_CAPACITY)
+}
+
 /// A whole ASS script: the header plus every caption. For a recording sidecar,
 /// where all the captions are known.
 ///
@@ -115,9 +217,12 @@ impl Default for Options {
 /// already be relative to the start of the recording, not broadcast PTS. See
 /// [`crate::render::timeline::rebase`].
 #[must_use]
+#[optimize(speed)]
 pub fn to_file(captions: &[Timed<Caption>], options: &Options) -> String {
     let plane = plane_of(captions);
-    let mut out = header(plane, options);
+    let mut out = String::with_capacity(estimate_ass_capacity(captions, options));
+    write_header(&mut out, plane, options);
+    let mut scratch = InkScratch::default();
     for timed in captions {
         write_caption(
             &mut out,
@@ -126,6 +231,7 @@ pub fn to_file(captions: &[Timed<Caption>], options: &Options) -> String {
             timed.end_ms,
             plane,
             options.font_size_ratio,
+            &mut scratch,
         );
     }
     out
@@ -134,7 +240,12 @@ pub fn to_file(captions: &[Timed<Caption>], options: &Options) -> String {
 /// The script header, declaring the caption plane as the coordinate system.
 #[must_use]
 pub fn header(plane: (i32, i32), options: &Options) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(512 + options.font.len());
+    write_header(&mut out, plane, options);
+    out
+}
+
+fn write_header(out: &mut String, plane: (i32, i32), options: &Options) {
     out.push_str("[Script Info]\n");
     out.push_str("; ARIB STD-B24 captions, rendered by arib-caption\n");
     out.push_str("ScriptType: v4.00+\n");
@@ -153,7 +264,7 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
     out.push_str("Style: Default,");
     out.push_str(&options.font);
     out.push(',');
-    write_num(&mut out, 36.0 * f64::from(options.font_size_ratio));
+    write_num(out, 36.0 * f64::from(options.font_size_ratio));
     out.push_str(
         ",&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
          0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
@@ -163,10 +274,10 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
     out.push_str(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
     );
-    out
 }
 
 /// Every `Dialogue` line one caption produces.
+#[optimize(speed)]
 fn write_caption(
     out: &mut String,
     caption: &Caption,
@@ -174,6 +285,7 @@ fn write_caption(
     end_ms: i64,
     plane: (i32, i32),
     font_size_ratio: f32,
+    scratch: &mut InkScratch,
 ) {
     let scale = Scale::to(plane, caption);
     for region in &caption.regions {
@@ -186,11 +298,13 @@ fn write_caption(
             scale,
             &caption.drcs,
             font_size_ratio,
+            scratch,
         );
     }
 }
 
 /// One drawing per run of cells sharing a background colour.
+#[optimize(speed)]
 fn write_backgrounds(
     out: &mut String,
     region: &CaptionRegion,
@@ -239,6 +353,11 @@ fn write_backgrounds(
 /// A DRCS cell breaks the run and becomes a drawing of its own. It has to: the
 /// pen inside a `Dialogue` advances by glyph, and a drawing does not advance it
 /// at all, so anything after one in the same line would slide left by a cell.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threading reusable InkScratch avoids per-glyph heap allocations"
+)]
+#[optimize(speed)]
 fn write_text(
     out: &mut String,
     region: &CaptionRegion,
@@ -247,6 +366,7 @@ fn write_text(
     scale: Scale,
     drcs: &HashMap<u32, Drcs>,
     ratio: f32,
+    scratch: &mut InkScratch,
 ) {
     for run in region.chars.chunk_by(|a, b| {
         Metrics::of(a, scale, ratio) == Metrics::of(b, scale, ratio)
@@ -255,7 +375,7 @@ fn write_text(
     }) {
         let first = &run[0];
         if let Some(glyph) = glyph_of(first, drcs) {
-            write_glyph(out, first, glyph, start_ms, end_ms, scale);
+            write_glyph(out, first, glyph, start_ms, end_ms, scale, scratch);
             continue;
         }
         out.push_str("Dialogue: 1,");
@@ -270,7 +390,7 @@ fn write_text(
             f64::from(first.y) + f64::from(first.section_height()) / 2.0,
         );
         out.push(')');
-        let _ = write!(out, "{}", Metrics::of(first, scale, ratio));
+        Metrics::of(first, scale, ratio).write_to(out);
         write_appearance(out, first, None, false);
         out.push('}');
         let mut prev: Option<&CaptionChar> = None;
@@ -289,6 +409,7 @@ fn write_text(
 ///
 /// A glyph the replacement table resolved is *not* one of these: once the
 /// character is known, a font draws it better than a 36×36 stencil does.
+#[inline]
 fn glyph_of<'a>(ch: &CaptionChar, drcs: &'a HashMap<u32, Drcs>) -> Option<&'a Drcs> {
     let CharBody::Drcs { code } = ch.body else {
         return None;
@@ -308,6 +429,7 @@ fn glyph_of<'a>(ch: &CaptionChar, drcs: &'a HashMap<u32, Drcs>) -> Option<&'a Dr
 /// hold for libass by measurement: it scales drawings, and `\an7\pos` anchors
 /// the path's own origin rather than the ink's bounding box, so a glyph with an
 /// empty left column still lands where the cell is.
+#[optimize(speed)]
 fn write_glyph(
     out: &mut String,
     ch: &CaptionChar,
@@ -315,6 +437,7 @@ fn write_glyph(
     start_ms: i64,
     end_ms: i64,
     scale: Scale,
+    scratch: &mut InkScratch,
 ) {
     let cell_w = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
     let cell_h = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
@@ -323,22 +446,16 @@ fn write_glyph(
     let y = f64::from(ch.y) + (f64::from(ch.section_height()) - cell_h / scale.sy) / 2.0;
 
     let levels = glyph.depth.clamp(2, 256);
-    let mut path = String::new();
     for level in 1..levels {
         let Ok(level_u8) = u8::try_from(level) else {
             break;
         };
-        let rects = ink(glyph, level_u8);
-        if rects.is_empty() {
+        ink_into(glyph, level_u8, scratch);
+        if scratch.done.is_empty() {
             continue;
         }
-        path.clear();
-        for (rx, ry, rw, rh) in rects {
-            let (x2, y2) = (rx + rw, ry + rh);
-            let _ = write!(path, "m {rx} {ry} l {x2} {ry} l {x2} {y2} l {rx} {y2} ");
-        }
         let opacity = u32::from(ch.text_color.a) * level / (levels - 1);
-        let alpha_byte = 255 - u8::try_from(opacity.min(255)).unwrap_or(255);
+        let alpha_byte = 255 - u8::try_from(opacity).unwrap_or(255);
         out.push_str("Dialogue: 1,");
         write_timestamp(out, start_ms);
         out.push(',');
@@ -353,8 +470,36 @@ fn write_glyph(
         write_num(out, scale_y);
         out.push_str("\\1c");
         write_colour(out, ch.text_color);
-        let _ = writeln!(out, "\\1a&H{alpha_byte:02X}&}}{}{{\\p0}}", path.trim_end());
+        out.push_str("\\1a&H");
+        push_hex_u8(out, alpha_byte);
+        out.push_str("&}");
+        for (idx, &(rx, ry, rw, rh)) in scratch.done.as_slice().iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            write_rect(out, rx, ry, rx + rw, ry + rh);
+        }
+        out.push_str("{\\p0}\n");
     }
+}
+
+fn write_rect(out: &mut String, rx: u32, ry: u32, x2: u32, y2: u32) {
+    out.push_str("m ");
+    push_u32(out, rx);
+    out.push(' ');
+    push_u32(out, ry);
+    out.push_str(" l ");
+    push_u32(out, x2);
+    out.push(' ');
+    push_u32(out, ry);
+    out.push_str(" l ");
+    push_u32(out, x2);
+    out.push(' ');
+    push_u32(out, y2);
+    out.push_str(" l ");
+    push_u32(out, rx);
+    out.push(' ');
+    push_u32(out, y2);
 }
 
 /// The pixels at one level, merged into as few rectangles as possible.
@@ -362,12 +507,22 @@ fn write_glyph(
 /// Row by row, extending a rectangle downwards while the row below repeats it.
 /// Worth the few lines: a DRCS glyph is often sent at double height with every
 /// row duplicated, and a rectangle per row would double the path for nothing.
-fn ink(glyph: &Drcs, level: u8) -> Vec<(u32, u32, u32, u32)> {
-    let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
-    let mut open: Vec<(u32, u32, u32)> = Vec::new();
+#[optimize(speed)]
+fn ink_into(glyph: &Drcs, level: u8, scratch: &mut InkScratch) {
+    scratch.done.clear();
+    scratch.runs[0].clear();
+    scratch.runs[1].clear();
+    let mut active = 0usize;
 
     for y in 0..glyph.height {
-        let mut row: Vec<(u32, u32)> = Vec::new();
+        let (first, second) = scratch.runs.split_at_mut(1);
+        let (open, next_open) = if active == 0 {
+            (first[0].as_slice(), &mut second[0])
+        } else {
+            (second[0].as_slice(), &mut first[0])
+        };
+        next_open.clear();
+        let mut open_index = 0usize;
         let mut x = 0;
         while x < glyph.width {
             if glyph.level(x, y) != level {
@@ -378,30 +533,39 @@ fn ink(glyph: &Drcs, level: u8) -> Vec<(u32, u32, u32, u32)> {
             while x < glyph.width && glyph.level(x, y) == level {
                 x += 1;
             }
-            row.push((from, x - from));
-        }
+            let width = x - from;
 
-        let mut still_open = Vec::with_capacity(row.len());
-        for (rx, rw) in row {
-            match open.iter().position(|&(ox, ow, _)| ox == rx && ow == rw) {
-                Some(i) => {
-                    let (_, _, top) = open.remove(i);
-                    still_open.push((rx, rw, top));
+            while open_index < open.len() && open[open_index].0 < from {
+                let (ox, ow, top) = open[open_index];
+                scratch.done.push((ox, top, ow, y - top));
+                open_index += 1;
+            }
+            if open_index < open.len() && open[open_index].0 == from {
+                let (ox, ow, top) = open[open_index];
+                open_index += 1;
+                if ow == width {
+                    next_open.push((from, width, top));
+                } else {
+                    scratch.done.push((ox, top, ow, y - top));
+                    next_open.push((from, width, y));
                 }
-                None => still_open.push((rx, rw, y)),
+            } else {
+                next_open.push((from, width, y));
             }
         }
-        for (ox, ow, top) in open.drain(..) {
-            done.push((ox, top, ow, y - top));
+        for &(ox, ow, top) in &open[open_index..] {
+            scratch.done.push((ox, top, ow, y - top));
         }
-        open = still_open;
+        active ^= 1;
     }
-    for (ox, ow, top) in open {
-        done.push((ox, top, ow, glyph.height - top));
+    for &(ox, ow, top) in scratch.runs[active].as_slice() {
+        scratch.done.push((ox, top, ow, glyph.height - top));
     }
 
-    done.sort_unstable_by_key(|&(x, y, _, _)| (y, x));
-    done
+    scratch
+        .done
+        .as_mut_slice()
+        .sort_unstable_by_key(|&(x, y, _, _)| (y, x));
 }
 
 /// The override tags that turn the previous character's appearance into this
@@ -440,15 +604,15 @@ fn write_appearance(out: &mut String, ch: &CaptionChar, prev: Option<&CaptionCha
     let was = prev.map_or_default(|p| p.style);
     if was.bold != ch.style.bold {
         open(out);
-        let _ = write!(out, "\\b{}", u8::from(ch.style.bold));
+        out.push_str(if ch.style.bold { "\\b1" } else { "\\b0" });
     }
     if was.italic != ch.style.italic {
         open(out);
-        let _ = write!(out, "\\i{}", u8::from(ch.style.italic));
+        out.push_str(if ch.style.italic { "\\i1" } else { "\\i0" });
     }
     if was.underline != ch.style.underline {
         open(out);
-        let _ = write!(out, "\\u{}", u8::from(ch.style.underline));
+        out.push_str(if ch.style.underline { "\\u1" } else { "\\u0" });
     }
     if braced && opened {
         out.push('}');
@@ -477,6 +641,7 @@ struct Metrics {
 }
 
 impl Metrics {
+    #[inline]
     fn of(ch: &CaptionChar, scale: Scale, ratio: f32) -> Metrics {
         let em = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
         let glyph_width = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
@@ -497,17 +662,15 @@ impl Metrics {
             fsp,
         }
     }
-}
 
-impl std::fmt::Display for Metrics {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("\\fs")?;
-        write_num(formatter, self.em * self.ratio);
-        formatter.write_str("\\fscx")?;
-        write_num(formatter, self.fscx);
-        formatter.write_str("\\fsp")?;
-        write_num(formatter, self.fsp);
-        Ok(())
+    #[inline]
+    fn write_to(self, out: &mut String) {
+        out.push_str("\\fs");
+        write_num(out, self.em * self.ratio);
+        out.push_str("\\fscx");
+        write_num(out, self.fscx);
+        out.push_str("\\fsp");
+        write_num(out, self.fsp);
     }
 }
 
@@ -537,15 +700,18 @@ impl Scale {
         Scale { sx, sy }
     }
 
-    fn write_x(self, out: &mut impl std::fmt::Write, v: i32) {
+    #[inline]
+    fn write_x(self, out: &mut String, v: i32) {
         write_num(out, f64::from(v) * self.sx);
     }
 
-    fn write_y(self, out: &mut impl std::fmt::Write, v: i32) {
+    #[inline]
+    fn write_y(self, out: &mut String, v: i32) {
         write_num(out, f64::from(v) * self.sy);
     }
 
-    fn write_yf(self, out: &mut impl std::fmt::Write, v: f64) {
+    #[inline]
+    fn write_yf(self, out: &mut String, v: f64) {
         write_num(out, v * self.sy);
     }
 }
@@ -559,53 +725,97 @@ fn plane_of(captions: &[Timed<Caption>]) -> (i32, i32) {
         .unwrap_or(DEFAULT_PLANE)
 }
 
+#[inline]
 fn text_of(ch: &CaptionChar) -> &str {
     ch.text().unwrap_or(GETA)
 }
 
+#[inline]
+fn push_hex_u8(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+}
+
 /// `&HBBGGRR&` — ASS orders the channels backwards from everything else.
-fn write_colour(out: &mut impl std::fmt::Write, c: Rgba) {
-    let _ = write!(out, "&H{:02X}{:02X}{:02X}&", c.b, c.g, c.r);
+#[inline]
+fn write_colour(out: &mut String, c: Rgba) {
+    out.push_str("&H");
+    push_hex_u8(out, c.b);
+    push_hex_u8(out, c.g);
+    push_hex_u8(out, c.r);
+    out.push('&');
 }
 
 /// `&HAA&`, where ASS counts *transparency*: 00 is opaque.
-fn write_alpha(out: &mut impl std::fmt::Write, c: Rgba) {
-    let _ = write!(out, "&H{:02X}&", 255 - c.a);
+#[inline]
+fn write_alpha(out: &mut String, c: Rgba) {
+    out.push_str("&H");
+    push_hex_u8(out, 255 - c.a);
+    out.push('&');
 }
 
 /// `H:MM:SS.cc` — ASS keeps hundredths and no more.
-fn write_timestamp(out: &mut impl std::fmt::Write, ms: i64) {
-    let cs = (ms.max(0) + 5) / 10;
-    let _ = write!(
-        out,
-        "{}:{:02}:{:02}.{:02}",
-        cs / 360_000,
-        (cs / 6_000) % 60,
-        (cs / 100) % 60,
-        cs % 100
-    );
+#[inline]
+fn write_timestamp(out: &mut String, ms: i64) {
+    let cs = ms.max(0).cast_unsigned().saturating_add(5) / 10;
+    push_u64(out, cs / 360_000);
+    out.push(':');
+    push_two_digits(out, ((cs / 6_000) % 60) as u8);
+    out.push(':');
+    push_two_digits(out, ((cs / 100) % 60) as u8);
+    out.push('.');
+    push_two_digits(out, (cs % 100) as u8);
 }
 
-fn write_num(out: &mut impl std::fmt::Write, v: f64) {
+fn write_num(out: &mut String, v: f64) {
     if !v.is_finite() {
-        let _ = out.write_str("0");
+        std::hint::cold_path();
+        out.push('0');
         return;
     }
-    let rounded = (v * 100.0).round() / 100.0;
-    if !rounded.is_finite() {
-        let _ = out.write_str("0");
+    let scaled = (v * 100.0).round();
+    if !scaled.is_finite() {
+        std::hint::cold_path();
+        out.push('0');
         return;
     }
-    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
-    if rounded.fract() == 0.0 {
-        let _ = write!(out, "{rounded:.0}");
-    } else {
-        let _ = write!(out, "{rounded}");
+    if scaled.abs() <= MAX_EXACT_INTEGER_F64 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scaled is finite, rounded to an integer, and bounded by 2^53 - 1"
+        )]
+        let hundredths = scaled as i64;
+        if hundredths == 0 {
+            out.push('0');
+            return;
+        }
+        if hundredths < 0 {
+            out.push('-');
+        }
+        let abs = hundredths.unsigned_abs();
+        push_u64(out, abs / 100);
+        let frac = (abs % 100) as u8;
+        if frac != 0 {
+            out.push('.');
+            let tens = frac / 10;
+            let ones = frac % 10;
+            out.push(char::from(b'0' + tens));
+            if ones != 0 {
+                out.push(char::from(b'0' + ones));
+            }
+        }
+        return;
     }
+    std::hint::cold_path();
+    let rounded = scaled / 100.0;
+    let _ = write!(out, "{rounded:.0}");
 }
 
 /// Braces open an override block, so a caption containing one would be read as
 /// markup. Nothing else in ASS text is special.
+#[inline]
+#[optimize(speed)]
 fn write_escaped(out: &mut String, text: &str) {
     let mut start = 0;
     for (index, ch) in text.char_indices() {
@@ -922,5 +1132,115 @@ mod tests {
         assert_eq!(format_num(f64::INFINITY), "0");
         assert_eq!(format_num(f64::NEG_INFINITY), "0");
         assert_eq!(format_num(-0.001), "0");
+        assert_eq!(format_num(0.0), "0");
+        assert_eq!(format_num(120.0), "120");
+        assert_eq!(format_num(12.50), "12.5");
+        assert_eq!(format_num(50.05), "50.05");
+        assert_eq!(format_num(50.224), "50.22");
+        assert_eq!(format_num(-12.304), "-12.3");
+        assert_eq!(format_num(1e16), "10000000000000000");
+    }
+
+    #[test]
+    fn ink_merges_matching_runs_and_closes_runs_whose_width_changes_at_same_x() {
+        let glyph = Drcs {
+            width: 8,
+            height: 4,
+            depth: 2,
+            depth_bits: 1,
+            pixels: vec![0b1100_1100, 0b1110_1100, 0b1110_0100, 0b0000_0100],
+            md5: "test".into(),
+            alternative: None,
+        };
+        let mut scratch = InkScratch::default();
+        ink_into(&glyph, 1, &mut scratch);
+        assert_eq!(
+            scratch.done.as_slice(),
+            &[(0, 0, 2, 1), (4, 0, 2, 2), (0, 1, 3, 2), (5, 2, 1, 2)]
+        );
+        assert!(!scratch.done.spilled);
+        assert!(!scratch.runs[0].spilled);
+        assert!(!scratch.runs[1].spilled);
+    }
+
+    #[test]
+    fn ink_spills_cleanly_for_oversized_checkerboard_drcs_and_reuses_inline_storage() {
+        let width = 80u32;
+        let height = 6u32;
+        let mut pixels = Vec::with_capacity((width * height / 8) as usize);
+        for y in 0..height {
+            let row_byte = if y % 2 == 0 { 0xAA } else { 0x55 };
+            for _ in 0..(width / 8) {
+                pixels.push(row_byte);
+            }
+        }
+        let oversized = Drcs {
+            width,
+            height,
+            depth: 2,
+            depth_bits: 1,
+            pixels,
+            md5: "oversized".into(),
+            alternative: None,
+        };
+        let mut scratch = InkScratch::default();
+        ink_into(&oversized, 1, &mut scratch);
+
+        assert!(scratch.done.spilled);
+        assert!(scratch.runs[0].spilled || scratch.runs[1].spilled);
+        assert_eq!(scratch.done.as_slice().len(), 240);
+        assert_eq!(scratch.done.as_slice()[0], (0, 0, 1, 1));
+        assert_eq!(scratch.done.as_slice()[40], (1, 1, 1, 1));
+        assert_eq!(scratch.done.as_slice()[239], (79, 5, 1, 1));
+
+        ink_into(&stencil(), 1, &mut scratch);
+        assert!(!scratch.done.spilled);
+        assert_eq!(scratch.done.as_slice(), &[(0, 0, 4, 1), (1, 1, 2, 3)]);
+    }
+
+    #[test]
+    fn estimate_ass_capacity_is_bounded_for_repetitive_and_malformed_drcs() {
+        let mut drcs_char = cell(0, 0, "");
+        drcs_char.body = CharBody::Drcs { code: 0x4121 };
+
+        let huge_empty = Drcs {
+            width: 255,
+            height: 255,
+            depth: 2,
+            depth_bits: 1,
+            pixels: vec![0; (255 * 255usize).div_ceil(8)],
+            md5: "empty255".into(),
+            alternative: None,
+        };
+        let mut repeated = caption_of(vec![drcs_char.clone(); 50_000]);
+        repeated.drcs.insert(0x4121, huge_empty);
+        let timed_repeated = [Timed {
+            start_ms: 0,
+            end_ms: 1000,
+            value: repeated,
+        }];
+        let estimate = estimate_ass_capacity(&timed_repeated, &Options::default());
+        assert!(estimate <= MAX_PREALLOCATED_ASS_CAPACITY);
+        assert!(to_file(&timed_repeated, &Options::default()).contains("[Events]"));
+
+        let overflow_dims = Drcs {
+            width: u32::MAX,
+            height: u32::MAX,
+            depth: 2,
+            depth_bits: 1,
+            pixels: Vec::new(),
+            md5: "overflow".into(),
+            alternative: None,
+        };
+        let mut overflow_caption = caption_of(vec![drcs_char]);
+        overflow_caption.drcs.insert(0x4121, overflow_dims);
+        let timed_overflow = [Timed {
+            start_ms: 0,
+            end_ms: 1000,
+            value: overflow_caption,
+        }];
+        let overflow_estimate = estimate_ass_capacity(&timed_overflow, &Options::default());
+        assert!(overflow_estimate < 4096);
+        assert!(to_file(&timed_overflow, &Options::default()).contains("[Events]"));
     }
 }

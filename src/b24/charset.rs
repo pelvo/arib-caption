@@ -46,6 +46,7 @@ impl SizeContext {
     }
 }
 
+#[inline]
 fn mapped(cp: u32) -> Option<char> {
     if cp == 0 || cp == 0xfffd {
         return None;
@@ -53,6 +54,7 @@ fn mapped(cp: u32) -> Option<char> {
     char::from_u32(cp)
 }
 
+#[inline]
 fn from_table(table: &[u32], index: usize) -> Resolved {
     let cp = table.get(index).copied().unwrap_or(0);
     Resolved {
@@ -63,6 +65,8 @@ fn from_table(table: &[u32], index: usize) -> Resolved {
 
 /// Resolve a one-byte set's character. `code` is the `0x21..=0x7E` byte.
 #[must_use]
+#[inline]
+#[optimize(speed)]
 pub fn resolve_single(set: GraphicSet, code: u8, size: SizeContext) -> Option<Resolved> {
     let index = usize::from(code.checked_sub(0x21)?);
     Some(match set {
@@ -102,10 +106,13 @@ pub fn resolve_single(set: GraphicSet, code: u8, size: SizeContext) -> Option<Re
 
 /// Resolve a two-byte set's character from its `(ku, ten)` pair, both 0-based.
 #[must_use]
+#[inline]
+#[optimize(speed)]
 pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> Resolved {
     const GAIJI_BEGIN_KU: u32 = 84;
 
     if ku >= 94 || ten >= 94 {
+        std::hint::cold_path();
         return Resolved {
             text: GETA,
             pua: None,
@@ -186,6 +193,8 @@ fn euc_jp_plane2(ku: u32, ten: u32) -> Resolved {
     decode_euc_jp(&[0x8f, ku_byte, ten_byte])
 }
 
+#[inline]
+#[optimize(speed)]
 fn decode_euc_jp(bytes: &[u8]) -> Resolved {
     let mut decoder = encoding_rs::EUC_JP.new_decoder_without_bom_handling();
     let mut buf = [0u8; 4];

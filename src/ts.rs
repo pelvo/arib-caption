@@ -34,8 +34,9 @@ pub struct CaptionStream {
 impl CaptionStream {
     /// Returns `true` when the component tag belongs to the superimpose range (`0x38..=0x3F`).
     #[must_use]
-    pub fn is_superimpose(&self) -> bool {
-        matches!(self.component_tag, Some(tag) if (0x38..=0x3f).contains(&tag))
+    #[inline]
+    pub const fn is_superimpose(&self) -> bool {
+        matches!(self.component_tag, Some(tag) if tag >= 0x38 && tag <= 0x3f)
     }
 }
 
@@ -65,6 +66,7 @@ impl ServiceScanner {
     }
 
     /// Feed a TS packet. Returns the caption streams known so far.
+    #[optimize(speed)]
     pub fn push(&mut self, packet: &[u8]) -> &[CaptionStream] {
         let Some(packet) = payload_of(packet) else {
             return &self.tables.found;
@@ -131,8 +133,8 @@ impl PsiTables {
             return;
         };
         for entry in body.as_chunks::<4>().0 {
-            let program = (u16::from(entry[0]) << 8) | u16::from(entry[1]);
-            let pid = (u16::from(entry[2] & 0x1f) << 8) | u16::from(entry[3]);
+            let program = u16::from_be_bytes([entry[0], entry[1]]);
+            let pid = u16::from_be_bytes([entry[2] & 0x1f, entry[3]]);
             if program != 0 && !self.pmt_pids.iter().any(|&(pr, _)| pr == program) {
                 self.pmt_pids.push((program, pid));
             }
@@ -146,17 +148,17 @@ impl PsiTables {
         let Some(body) = section_body(section) else {
             return;
         };
-        let service_id = (u16::from(section[3]) << 8) | u16::from(section[4]);
+        let service_id = u16::from_be_bytes([section[3], section[4]]);
         if body.len() < 4 {
             return;
         }
-        let program_info_length = (usize::from(body[2] & 0x0f) << 8) | usize::from(body[3]);
+        let program_info_length = usize::from(u16::from_be_bytes([body[2] & 0x0f, body[3]]));
         let mut off = 4 + program_info_length;
         while off + 5 <= body.len() {
             let stream_type = body[off];
-            let pid = (u16::from(body[off + 1] & 0x1f) << 8) | u16::from(body[off + 2]);
+            let pid = u16::from_be_bytes([body[off + 1] & 0x1f, body[off + 2]]);
             let es_info_length =
-                (usize::from(body[off + 3] & 0x0f) << 8) | usize::from(body[off + 4]);
+                usize::from(u16::from_be_bytes([body[off + 3] & 0x0f, body[off + 4]]));
             let desc_start = off + 5;
             let desc_end = desc_start + es_info_length;
             if desc_end > body.len() {
@@ -288,6 +290,7 @@ struct PsiPayloadPacket<'a> {
     scrambling_control: u8,
 }
 
+#[inline]
 fn payload_of(packet: &[u8]) -> Option<PsiPayloadPacket<'_>> {
     let parsed = transport_stream_packet_view(packet)?;
     if !parsed.has_payload || parsed.payload.is_empty() {
@@ -380,21 +383,29 @@ impl PacketSplitter {
     }
 
     /// Extracts the next synchronized 188-byte packet, if one is buffered.
+    #[optimize(speed)]
     pub fn next_packet(&mut self) -> Option<[u8; TS_PACKET_SIZE]> {
         if !self.synced {
+            std::hint::cold_path();
             let mut i = self.pos;
-            loop {
-                if i + TS_PACKET_SIZE + 1 > self.buf.len() {
-                    self.pos = i;
+            while let Some(rel) = self.buf[i..].iter().position(|&byte| byte == SYNC_BYTE) {
+                let candidate = i + rel;
+                if candidate + TS_PACKET_SIZE >= self.buf.len() {
+                    self.pos = candidate;
                     self.maybe_compact();
                     return None;
                 }
-                if self.buf[i] == SYNC_BYTE && self.buf[i + TS_PACKET_SIZE] == SYNC_BYTE {
-                    self.pos = i;
+                if self.buf[candidate + TS_PACKET_SIZE] == SYNC_BYTE {
+                    self.pos = candidate;
                     self.synced = true;
                     break;
                 }
-                i += 1;
+                i = candidate + 1;
+            }
+            if !self.synced {
+                self.pos = self.buf.len();
+                self.maybe_compact();
+                return None;
             }
         }
         if self.buf.len() - self.pos < TS_PACKET_SIZE {
@@ -402,6 +413,7 @@ impl PacketSplitter {
             return None;
         }
         if self.buf[self.pos] != SYNC_BYTE {
+            std::hint::cold_path();
             self.synced = false;
             self.pos += 1;
             self.maybe_compact();
