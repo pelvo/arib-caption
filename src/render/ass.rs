@@ -150,12 +150,13 @@ pub fn header(plane: (i32, i32), options: &Options) -> String {
          BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
          BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
-    let _ = writeln!(
-        out,
-        "Style: Default,{},{},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
-         0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n",
-        options.font,
-        num(36.0 * f64::from(options.font_size_ratio))
+    out.push_str("Style: Default,");
+    out.push_str(&options.font);
+    out.push(',');
+    write_num(&mut out, 36.0 * f64::from(options.font_size_ratio));
+    out.push_str(
+        ",&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
+         0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
     );
 
     out.push_str("[Events]\n");
@@ -175,14 +176,13 @@ fn write_caption(
     font_size_ratio: f32,
 ) {
     let scale = Scale::to(plane, caption);
-    let (start, end) = (timestamp(start_ms), timestamp(end_ms));
     for region in &caption.regions {
-        write_backgrounds(out, region, &start, &end, scale);
+        write_backgrounds(out, region, start_ms, end_ms, scale);
         write_text(
             out,
             region,
-            &start,
-            &end,
+            start_ms,
+            end_ms,
             scale,
             &caption.drcs,
             font_size_ratio,
@@ -194,30 +194,42 @@ fn write_caption(
 fn write_backgrounds(
     out: &mut String,
     region: &CaptionRegion,
-    start: &str,
-    end: &str,
+    start_ms: i64,
+    end_ms: i64,
     scale: Scale,
 ) {
-    for run in runs(&region.chars, |a, b| a.back_color == b.back_color) {
+    for run in region.chars.chunk_by(|a, b| a.back_color == b.back_color) {
         let first = &run[0];
         if first.back_color.is_transparent() {
             continue;
         }
-        let x = scale.x(first.x);
-        let y = scale.y(first.y);
-        let w = scale.x(run.iter().map(CaptionChar::section_width).sum());
-        let h = scale.y(run
+        let width_sum = run.iter().map(CaptionChar::section_width).sum();
+        let height_max = run
             .iter()
             .map(CaptionChar::section_height)
             .max()
-            .unwrap_or(0));
-        let _ = writeln!(
-            out,
-            "Dialogue: 0,{start},{end},Default,,0,0,0,,{{\\an7\\pos({x},{y})\\p1\\bord0\\shad0\
-             \\1c{}\\1a{}}}m 0 0 l {w} 0 l {w} {h} l 0 {h}{{\\p0}}",
-            colour(first.back_color),
-            alpha(first.back_color),
-        );
+            .unwrap_or(0);
+        out.push_str("Dialogue: 0,");
+        write_timestamp(out, start_ms);
+        out.push(',');
+        write_timestamp(out, end_ms);
+        out.push_str(",Default,,0,0,0,,{\\an7\\pos(");
+        scale.write_x(out, first.x);
+        out.push(',');
+        scale.write_y(out, first.y);
+        out.push_str(")\\p1\\bord0\\shad0\\1c");
+        write_colour(out, first.back_color);
+        out.push_str("\\1a");
+        write_alpha(out, first.back_color);
+        out.push_str("}m 0 0 l ");
+        scale.write_x(out, width_sum);
+        out.push_str(" 0 l ");
+        scale.write_x(out, width_sum);
+        out.push(' ');
+        scale.write_y(out, height_max);
+        out.push_str(" l 0 ");
+        scale.write_y(out, height_max);
+        out.push_str("{\\p0}\n");
     }
 }
 
@@ -230,42 +242,46 @@ fn write_backgrounds(
 fn write_text(
     out: &mut String,
     region: &CaptionRegion,
-    start: &str,
-    end: &str,
+    start_ms: i64,
+    end_ms: i64,
     scale: Scale,
     drcs: &HashMap<u32, Drcs>,
     ratio: f32,
 ) {
-    for run in runs(&region.chars, |a, b| {
+    for run in region.chars.chunk_by(|a, b| {
         Metrics::of(a, scale, ratio) == Metrics::of(b, scale, ratio)
             && glyph_of(a, drcs).is_none()
             && glyph_of(b, drcs).is_none()
     }) {
         let first = &run[0];
         if let Some(glyph) = glyph_of(first, drcs) {
-            write_glyph(out, first, glyph, start, end, scale);
+            write_glyph(out, first, glyph, start_ms, end_ms, scale);
             continue;
         }
-        let mut head = String::new();
-        let mut body = String::new();
+        out.push_str("Dialogue: 1,");
+        write_timestamp(out, start_ms);
+        out.push(',');
+        write_timestamp(out, end_ms);
+        out.push_str(",Default,,0,0,0,,{\\an4\\pos(");
+        scale.write_x(out, first.x);
+        out.push(',');
+        scale.write_yf(
+            out,
+            f64::from(first.y) + f64::from(first.section_height()) / 2.0,
+        );
+        out.push(')');
+        let _ = write!(out, "{}", Metrics::of(first, scale, ratio));
+        write_appearance(out, first, None, false);
+        out.push('}');
         let mut prev: Option<&CaptionChar> = None;
         for ch in run {
-            let tags = appearance(ch, prev);
-            if prev.is_none() {
-                head = tags;
-            } else if !tags.is_empty() {
-                let _ = write!(body, "{{{tags}}}");
+            if prev.is_some() {
+                write_appearance(out, ch, prev, true);
             }
-            body.push_str(&escape(text_of(ch)));
+            write_escaped(out, text_of(ch));
             prev = Some(ch);
         }
-        let _ = writeln!(
-            out,
-            "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an4\\pos({},{}){}{head}}}{body}",
-            scale.x(first.x),
-            scale.yf(f64::from(first.y) + f64::from(first.section_height()) / 2.0),
-            Metrics::of(first, scale, ratio),
-        );
+        out.push('\n');
     }
 }
 
@@ -296,18 +312,18 @@ fn write_glyph(
     out: &mut String,
     ch: &CaptionChar,
     glyph: &Drcs,
-    start: &str,
-    end: &str,
+    start_ms: i64,
+    end_ms: i64,
     scale: Scale,
 ) {
     let cell_w = f64::from(ch.char_width) * f64::from(ch.char_horizontal_scale) * scale.sx;
     let cell_h = f64::from(ch.char_height) * f64::from(ch.char_vertical_scale) * scale.sy;
-    let scale_x = num(100.0 * cell_w / f64::from(glyph.width));
-    let scale_y = num(100.0 * cell_h / f64::from(glyph.height));
-    let x = scale.x(ch.x);
-    let y = scale.yf(f64::from(ch.y) + (f64::from(ch.section_height()) - cell_h / scale.sy) / 2.0);
+    let scale_x = 100.0 * cell_w / f64::from(glyph.width);
+    let scale_y = 100.0 * cell_h / f64::from(glyph.height);
+    let y = f64::from(ch.y) + (f64::from(ch.section_height()) - cell_h / scale.sy) / 2.0;
 
     let levels = glyph.depth.clamp(2, 256);
+    let mut path = String::new();
     for level in 1..levels {
         let Ok(level_u8) = u8::try_from(level) else {
             break;
@@ -316,21 +332,28 @@ fn write_glyph(
         if rects.is_empty() {
             continue;
         }
-        let mut path = String::new();
+        path.clear();
         for (rx, ry, rw, rh) in rects {
             let (x2, y2) = (rx + rw, ry + rh);
             let _ = write!(path, "m {rx} {ry} l {x2} {ry} l {x2} {y2} l {rx} {y2} ");
         }
         let opacity = u32::from(ch.text_color.a) * level / (levels - 1);
         let alpha_byte = 255 - u8::try_from(opacity.min(255)).unwrap_or(255);
-        let _ = writeln!(
-            out,
-            "Dialogue: 1,{start},{end},Default,,0,0,0,,{{\\an7\\pos({x},{y})\\p1\\bord0\\shad0\
-             \\fscx{scale_x}\\fscy{scale_y}\\1c{}\\1a&H{:02X}&}}{}{{\\p0}}",
-            colour(ch.text_color),
-            alpha_byte,
-            path.trim_end(),
-        );
+        out.push_str("Dialogue: 1,");
+        write_timestamp(out, start_ms);
+        out.push(',');
+        write_timestamp(out, end_ms);
+        out.push_str(",Default,,0,0,0,,{\\an7\\pos(");
+        scale.write_x(out, ch.x);
+        out.push(',');
+        scale.write_yf(out, y);
+        out.push_str(")\\p1\\bord0\\shad0\\fscx");
+        write_num(out, scale_x);
+        out.push_str("\\fscy");
+        write_num(out, scale_y);
+        out.push_str("\\1c");
+        write_colour(out, ch.text_color);
+        let _ = writeln!(out, "\\1a&H{alpha_byte:02X}&}}{}{{\\p0}}", path.trim_end());
     }
 }
 
@@ -382,44 +405,54 @@ fn ink(glyph: &Drcs, level: u8) -> Vec<(u32, u32, u32, u32)> {
 }
 
 /// The override tags that turn the previous character's appearance into this
-/// one's, unbraced — everything the style does not already give on the first
-/// character, only the differences after it.
-fn appearance(ch: &CaptionChar, prev: Option<&CaptionChar>) -> String {
-    let mut tags = String::new();
+/// one's — everything the style does not already give on the first character,
+/// only the differences after it.
+fn write_appearance(out: &mut String, ch: &CaptionChar, prev: Option<&CaptionChar>, braced: bool) {
+    let mut opened = !braced;
+    let mut open = |out: &mut String| {
+        if !opened {
+            out.push('{');
+            opened = true;
+        }
+    };
     if prev.map(|p| p.text_color) != Some(ch.text_color) {
-        let _ = write!(
-            tags,
-            "\\1c{}\\1a{}",
-            colour(ch.text_color),
-            alpha(ch.text_color)
-        );
+        open(out);
+        out.push_str("\\1c");
+        write_colour(out, ch.text_color);
+        out.push_str("\\1a");
+        write_alpha(out, ch.text_color);
     }
     let stroked = ch.style.stroke && !ch.stroke_color.is_transparent();
     let was_stroked = prev.is_some_and(|p| p.style.stroke && !p.stroke_color.is_transparent());
     let stroke_changed = stroked && prev.map(|p| p.stroke_color) != Some(ch.stroke_color);
     if stroked {
         if !was_stroked || stroke_changed {
-            let _ = write!(
-                tags,
-                "\\bord2\\3c{}\\3a{}",
-                colour(ch.stroke_color),
-                alpha(ch.stroke_color)
-            );
+            open(out);
+            out.push_str("\\bord2\\3c");
+            write_colour(out, ch.stroke_color);
+            out.push_str("\\3a");
+            write_alpha(out, ch.stroke_color);
         }
     } else if was_stroked {
-        tags.push_str("\\bord0");
+        open(out);
+        out.push_str("\\bord0");
     }
     let was = prev.map_or_default(|p| p.style);
     if was.bold != ch.style.bold {
-        let _ = write!(tags, "\\b{}", u8::from(ch.style.bold));
+        open(out);
+        let _ = write!(out, "\\b{}", u8::from(ch.style.bold));
     }
     if was.italic != ch.style.italic {
-        let _ = write!(tags, "\\i{}", u8::from(ch.style.italic));
+        open(out);
+        let _ = write!(out, "\\i{}", u8::from(ch.style.italic));
     }
     if was.underline != ch.style.underline {
-        let _ = write!(tags, "\\u{}", u8::from(ch.style.underline));
+        open(out);
+        let _ = write!(out, "\\u{}", u8::from(ch.style.underline));
     }
-    tags
+    if braced && opened {
+        out.push('}');
+    }
 }
 
 /// The size and spacing of one cell, expressed the way ASS expresses them.
@@ -468,13 +501,13 @@ impl Metrics {
 
 impl std::fmt::Display for Metrics {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "\\fs{}\\fscx{}\\fsp{}",
-            num(self.em * self.ratio),
-            num(self.fscx),
-            num(self.fsp)
-        )
+        formatter.write_str("\\fs")?;
+        write_num(formatter, self.em * self.ratio);
+        formatter.write_str("\\fscx")?;
+        write_num(formatter, self.fscx);
+        formatter.write_str("\\fsp")?;
+        write_num(formatter, self.fsp);
+        Ok(())
     }
 }
 
@@ -504,16 +537,16 @@ impl Scale {
         Scale { sx, sy }
     }
 
-    fn x(self, v: i32) -> String {
-        num(f64::from(v) * self.sx)
+    fn write_x(self, out: &mut impl std::fmt::Write, v: i32) {
+        write_num(out, f64::from(v) * self.sx);
     }
 
-    fn y(self, v: i32) -> String {
-        num(f64::from(v) * self.sy)
+    fn write_y(self, out: &mut impl std::fmt::Write, v: i32) {
+        write_num(out, f64::from(v) * self.sy);
     }
 
-    fn yf(self, v: f64) -> String {
-        num(v * self.sy)
+    fn write_yf(self, out: &mut impl std::fmt::Write, v: f64) {
+        write_num(out, v * self.sy);
     }
 }
 
@@ -526,75 +559,66 @@ fn plane_of(captions: &[Timed<Caption>]) -> (i32, i32) {
         .unwrap_or(DEFAULT_PLANE)
 }
 
-/// Consecutive characters for which `same` holds, in order.
-fn runs<F>(chars: &[CaptionChar], same: F) -> Vec<&[CaptionChar]>
-where
-    F: Fn(&CaptionChar, &CaptionChar) -> bool,
-{
-    let mut out = Vec::new();
-    let mut start = 0;
-    for i in 1..chars.len() {
-        if !same(&chars[i - 1], &chars[i]) {
-            out.push(&chars[start..i]);
-            start = i;
-        }
-    }
-    if start < chars.len() {
-        out.push(&chars[start..]);
-    }
-    out
-}
-
 fn text_of(ch: &CaptionChar) -> &str {
     ch.text().unwrap_or(GETA)
 }
 
 /// `&HBBGGRR&` — ASS orders the channels backwards from everything else.
-fn colour(c: Rgba) -> String {
-    format!("&H{:02X}{:02X}{:02X}&", c.b, c.g, c.r)
+fn write_colour(out: &mut impl std::fmt::Write, c: Rgba) {
+    let _ = write!(out, "&H{:02X}{:02X}{:02X}&", c.b, c.g, c.r);
 }
 
 /// `&HAA&`, where ASS counts *transparency*: 00 is opaque.
-fn alpha(c: Rgba) -> String {
-    format!("&H{:02X}&", 255 - c.a)
+fn write_alpha(out: &mut impl std::fmt::Write, c: Rgba) {
+    let _ = write!(out, "&H{:02X}&", 255 - c.a);
 }
 
 /// `H:MM:SS.cc` — ASS keeps hundredths and no more.
-fn timestamp(ms: i64) -> String {
+fn write_timestamp(out: &mut impl std::fmt::Write, ms: i64) {
     let cs = (ms.max(0) + 5) / 10;
-    format!(
+    let _ = write!(
+        out,
         "{}:{:02}:{:02}.{:02}",
         cs / 360_000,
         (cs / 6_000) % 60,
         (cs / 100) % 60,
         cs % 100
-    )
+    );
 }
 
-fn num(v: f64) -> String {
+fn write_num(out: &mut impl std::fmt::Write, v: f64) {
     if !v.is_finite() {
-        return "0".to_string();
+        let _ = out.write_str("0");
+        return;
     }
     let rounded = (v * 100.0).round() / 100.0;
     if !rounded.is_finite() {
-        return "0".to_string();
+        let _ = out.write_str("0");
+        return;
     }
     let rounded = if rounded == 0.0 { 0.0 } else { rounded };
     if rounded.fract() == 0.0 {
-        format!("{rounded:.0}")
+        let _ = write!(out, "{rounded:.0}");
     } else {
-        format!("{rounded}")
+        let _ = write!(out, "{rounded}");
     }
 }
 
 /// Braces open an override block, so a caption containing one would be read as
 /// markup. Nothing else in ASS text is special.
-fn escape(text: &str) -> String {
-    if text.contains(['{', '}']) {
-        text.replace('{', "\\{").replace('}', "\\}")
-    } else {
-        text.to_string()
+fn write_escaped(out: &mut String, text: &str) {
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        let replacement = match ch {
+            '{' => "\\{",
+            '}' => "\\}",
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        out.push_str(replacement);
+        start = index + ch.len_utf8();
     }
+    out.push_str(&text[start..]);
 }
 
 #[cfg(test)]
@@ -889,9 +913,14 @@ mod tests {
 
     #[test]
     fn non_finite_numbers_render_as_zero() {
-        assert_eq!(num(f64::NAN), "0");
-        assert_eq!(num(f64::INFINITY), "0");
-        assert_eq!(num(f64::NEG_INFINITY), "0");
-        assert_eq!(num(-0.001), "0");
+        let format_num = |value| {
+            let mut out = String::new();
+            write_num(&mut out, value);
+            out
+        };
+        assert_eq!(format_num(f64::NAN), "0");
+        assert_eq!(format_num(f64::INFINITY), "0");
+        assert_eq!(format_num(f64::NEG_INFINITY), "0");
+        assert_eq!(format_num(-0.001), "0");
     }
 }

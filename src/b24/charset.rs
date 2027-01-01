@@ -12,10 +12,10 @@ use super::tables;
 
 /// The character a slot resolves to, plus its Private Use Area alias when the
 /// symbol has one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolved {
-    /// Decoded UTF-8 character text.
-    pub text: String,
+    /// Decoded Unicode scalar value.
+    pub text: char,
     /// Optional Private Use Area alias for ARIB additional symbols.
     pub pua: Option<char>,
 }
@@ -56,7 +56,7 @@ fn mapped(cp: u32) -> Option<char> {
 fn from_table(table: &[u32], index: usize) -> Resolved {
     let cp = table.get(index).copied().unwrap_or(0);
     Resolved {
-        text: mapped(cp).unwrap_or(GETA).into(),
+        text: mapped(cp).unwrap_or(GETA),
         pua: None,
     }
 }
@@ -107,7 +107,7 @@ pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> 
 
     if ku >= 94 || ten >= 94 {
         return Resolved {
-            text: GETA.into(),
+            text: GETA,
             pua: None,
         };
     }
@@ -122,20 +122,18 @@ pub fn resolve_double(set: GraphicSet, ku: u32, ten: u32, size: SizeContext) -> 
                 return from_table(&tables::KANJI_SYMBOLS_HALFWIDTH, (ku * 94 + ten) as usize);
             }
             let mut resolved = euc_jp_plane1(ku, ten);
-            if size.ascii()
-                && let Some(c) = resolved.text.chars().next()
-            {
-                let cp = c as u32;
+            if size.ascii() {
+                let cp = resolved.text as u32;
                 if (cp == 0x3000 || (0xff01..=0xff5e).contains(&cp))
                     && let Some(half) = char::from_u32((cp & 0xff) + 0x20)
                 {
-                    resolved.text = half.into();
+                    resolved.text = half;
                 }
             }
             resolved
         }
         _ => Resolved {
-            text: GETA.into(),
+            text: GETA,
             pua: None,
         },
     }
@@ -157,7 +155,7 @@ fn additional_symbol(row: u32, ten: u32) -> Resolved {
         char::from_u32(pua)
     };
     Resolved {
-        text: mapped(ucs).unwrap_or(GETA).into(),
+        text: mapped(ucs).unwrap_or(GETA),
         pua,
     }
 }
@@ -168,7 +166,7 @@ fn euc_jp_plane1(ku: u32, ten: u32) -> Resolved {
         ten.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
     ) else {
         return Resolved {
-            text: GETA.into(),
+            text: GETA,
             pua: None,
         };
     };
@@ -181,7 +179,7 @@ fn euc_jp_plane2(ku: u32, ten: u32) -> Resolved {
         ten.checked_add(0xa1).and_then(|v| u8::try_from(v).ok()),
     ) else {
         return Resolved {
-            text: GETA.into(),
+            text: GETA,
             pua: None,
         };
     };
@@ -189,19 +187,19 @@ fn euc_jp_plane2(ku: u32, ten: u32) -> Resolved {
 }
 
 fn decode_euc_jp(bytes: &[u8]) -> Resolved {
-    let (text, _, had_error) = encoding_rs::EUC_JP.decode(bytes);
-    let c = if had_error {
+    let mut decoder = encoding_rs::EUC_JP.new_decoder_without_bom_handling();
+    let mut buf = [0u8; 4];
+    let (result, _, written, had_error) = decoder.decode_to_utf8(bytes, &mut buf, true);
+    let c = if had_error || result != encoding_rs::CoderResult::InputEmpty {
         GETA
     } else {
-        match text.chars().next() {
-            Some('\u{fffd}') | None => GETA,
-            Some(c) => c,
-        }
+        std::str::from_utf8(&buf[..written])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .filter(|&c| c != '\u{fffd}')
+            .unwrap_or(GETA)
     };
-    Resolved {
-        text: c.into(),
-        pua: None,
-    }
+    Resolved { text: c, pua: None }
 }
 
 #[cfg(test)]
@@ -222,14 +220,14 @@ mod tests {
     #[test]
     fn kanji_comes_out_of_euc_jp() {
         let r = resolve_double(GraphicSet::Kanji, 15, 0, NORMAL);
-        assert_eq!(r.text, "亜");
-        assert_eq!(resolve_double(GraphicSet::Kanji, 3, 0, NORMAL).text, "ぁ");
+        assert_eq!(r.text, '亜');
+        assert_eq!(resolve_double(GraphicSet::Kanji, 3, 0, NORMAL).text, 'ぁ');
     }
 
     #[test]
     fn additional_symbols_carry_a_pua_alias() {
         let r = resolve_double(GraphicSet::AdditionalSymbols, 89, 53, NORMAL);
-        assert_eq!(r.text.chars().next().unwrap() as u32, 0x1f211);
+        assert_eq!(r.text as u32, 0x1f211);
         assert!(r.pua.is_some(), "expected a PUA alias");
     }
 
@@ -239,19 +237,19 @@ mod tests {
             resolve_single(GraphicSet::Hiragana, 0x22, NORMAL)
                 .unwrap()
                 .text,
-            "あ"
+            'あ'
         );
         assert_eq!(
             resolve_single(GraphicSet::Alphanumeric, 0x41, NORMAL)
                 .unwrap()
                 .text,
-            "Ａ"
+            'Ａ'
         );
         assert_eq!(
             resolve_single(GraphicSet::Alphanumeric, 0x41, MSZ)
                 .unwrap()
                 .text,
-            "A"
+            'A'
         );
     }
 
@@ -260,14 +258,42 @@ mod tests {
         assert!(resolve_single(GraphicSet::MosaicA, 0x21, NORMAL).is_none());
         assert_eq!(
             resolve_double(GraphicSet::AdditionalSymbols, 93, 93, NORMAL).text,
-            GETA.to_string()
+            GETA
         );
+    }
+
+    #[test]
+    fn all_euc_jp_slots_match_allocating_decode() {
+        for ku in 0u32..94 {
+            for ten in 0u32..94 {
+                let ku_byte = u8::try_from(ku + 0xa1).unwrap();
+                let ten_byte = u8::try_from(ten + 0xa1).unwrap();
+                for bytes in [&[ku_byte, ten_byte][..], &[0x8f, ku_byte, ten_byte][..]] {
+                    let (decoded, _, had_error) = encoding_rs::EUC_JP.decode(bytes);
+                    let expected = if had_error {
+                        GETA
+                    } else {
+                        assert_eq!(
+                            decoded.chars().count(),
+                            1,
+                            "expected single scalar for {bytes:02x?}: {decoded:?}"
+                        );
+                        decoded
+                            .chars()
+                            .next()
+                            .filter(|&c| c != '\u{fffd}')
+                            .unwrap_or(GETA)
+                    };
+                    assert_eq!(decode_euc_jp(bytes).text, expected, "bytes {bytes:02x?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn out_of_range_ku_or_ten_resolves_to_geta() {
         let geta = Resolved {
-            text: GETA.into(),
+            text: GETA,
             pua: None,
         };
         for (set, ku, ten) in [

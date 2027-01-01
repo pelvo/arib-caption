@@ -162,6 +162,15 @@ impl CharScale {
     }
 }
 
+const MAX_DRCS_ENTRIES_PER_MAP: usize = 256;
+const MAX_DRCS_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+fn drcs_entry_bytes(drcs: &Drcs) -> usize {
+    std::mem::size_of::<Drcs>()
+        .saturating_add(drcs.pixels.len())
+        .saturating_add(drcs.md5.len())
+}
+
 /// Decodes one caption service.
 ///
 /// Feed it the PES payloads of a single PID in order. State persists between
@@ -177,7 +186,8 @@ pub struct Decoder {
     gx: [Codeset; 4],
     gl: usize,
     gr: usize,
-    drcs_maps: Vec<HashMap<u16, Drcs>>,
+    drcs_maps: [HashMap<u16, Drcs>; 16],
+    drcs_total_bytes: usize,
 
     swf: u8,
     plane_width: i32,
@@ -226,7 +236,8 @@ impl Decoder {
             gx: [codesets::KANJI; 4],
             gl: 0,
             gr: 2,
-            drcs_maps: vec![HashMap::new(); 16],
+            drcs_maps: std::array::from_fn(|_| HashMap::new()),
+            drcs_total_bytes: 0,
             swf: 7,
             plane_width: 960,
             plane_height: 540,
@@ -265,10 +276,37 @@ impl Decoder {
     /// Forget everything: called on a discontinuity, or when seeking.
     pub fn flush(&mut self) {
         self.prev_management_group = None;
+        self.clear_drcs_maps();
+        self.reset_state();
+    }
+
+    fn clear_drcs_maps(&mut self) {
         for map in &mut self.drcs_maps {
             map.clear();
         }
-        self.reset_state();
+        self.drcs_total_bytes = 0;
+    }
+
+    fn insert_drcs(&mut self, map_index: usize, key: u16, drcs: Drcs) {
+        let new_bytes = drcs_entry_bytes(&drcs);
+        if new_bytes > MAX_DRCS_TOTAL_BYTES {
+            return;
+        }
+        if let Some(previous) = self.drcs_maps[map_index].remove(&key) {
+            self.drcs_total_bytes = self
+                .drcs_total_bytes
+                .saturating_sub(drcs_entry_bytes(&previous));
+        }
+        if self.drcs_total_bytes.saturating_add(new_bytes) > MAX_DRCS_TOTAL_BYTES {
+            self.clear_drcs_maps();
+        } else if self.drcs_maps[map_index].len() >= MAX_DRCS_ENTRIES_PER_MAP {
+            let map = &mut self.drcs_maps[map_index];
+            let removed_bytes: usize = map.values().map(drcs_entry_bytes).sum();
+            map.clear();
+            self.drcs_total_bytes = self.drcs_total_bytes.saturating_sub(removed_bytes);
+        }
+        self.drcs_total_bytes = self.drcs_total_bytes.saturating_add(new_bytes);
+        self.drcs_maps[map_index].insert(key, drcs);
     }
 
     /// Decode one caption PES payload, with the PTS of the PES that carried it.
@@ -299,6 +337,7 @@ impl Decoder {
         self.drcs_used.clear();
         self.clear_screen = false;
         self.wait_ms = None;
+        self.builtin_sound = None;
 
         match &parsed.group {
             DataGroup::Management(m) => {
@@ -322,11 +361,17 @@ impl Decoder {
                     })
                     .transpose()?;
 
+                let group_changed = self
+                    .prev_management_group
+                    .is_some_and(|prev| prev != parsed.header.group);
                 self.prev_management_group = Some(parsed.header.group);
                 if let Some((language, swf, encoding)) = selected {
                     self.language = language;
                     self.swf = swf;
                     self.encoding = encoding;
+                }
+                if group_changed {
+                    self.clear_drcs_maps();
                 }
                 self.reset_state();
 
@@ -560,7 +605,7 @@ impl Decoder {
             c0::SP => {
                 let ideographic = self.encoding == Encoding::JisB24
                     && !(self.options.replace_msz_fullwidth_ascii && self.is_msz());
-                self.push_text(if ideographic { "\u{3000}" } else { " " }, None);
+                self.push_text(if ideographic { '\u{3000}' } else { ' ' }, None);
                 self.move_character_path(1);
                 1
             }
@@ -847,7 +892,7 @@ impl Decoder {
         {
             self.push_drcs(0, key);
         } else {
-            self.push_text(&text.to_string(), None);
+            self.push_text(text, None);
         }
         self.move_character_path(1);
         Some(len)
@@ -895,12 +940,12 @@ impl Decoder {
                     u32::from(ch2 - 0x21),
                     size,
                 );
-                self.push_text(&resolved.text, resolved.pua);
+                self.push_text(resolved.text, resolved.pua);
                 self.move_character_path(1);
             }
             other => {
                 if let Some(resolved) = charset::resolve_single(other, ch, size) {
-                    self.push_text(&resolved.text, resolved.pua);
+                    self.push_text(resolved.text, resolved.pua);
                     self.move_character_path(1);
                 }
             }
@@ -964,7 +1009,7 @@ impl Decoder {
                         };
                         if let GraphicSet::Drcs(index) = set.set {
                             let key = (character_code & 0x00ff) & 0x7f;
-                            self.drcs_maps[index as usize].insert(key, drcs);
+                            self.insert_drcs(index as usize, key, drcs);
                         }
                     } else {
                         let key = if (0xec00..=0xf8ff).contains(&character_code) {
@@ -972,7 +1017,7 @@ impl Decoder {
                         } else {
                             character_code & 0x7f7f
                         };
-                        self.drcs_maps[0].insert(key, drcs);
+                        self.insert_drcs(0, key, drcs);
                     }
                 } else {
                     if offset + 4 > data.len() {
@@ -987,13 +1032,14 @@ impl Decoder {
     }
 
     fn push_drcs(&mut self, map_index: u8, key: u16) {
-        let Some(drcs) = self.drcs_maps[map_index as usize].get(&key).cloned() else {
-            self.push_text(&GETA.to_string(), None);
+        let is_ruby = self.is_ruby();
+        let Some(drcs) = self.drcs_maps[map_index as usize].get(&key) else {
+            self.push_text(GETA, None);
             return;
         };
         let code = (u32::from(map_index) << 16) | u32::from(key);
         let body = if let Some(c) = drcs.alternative {
-            if !self.is_ruby() {
+            if !is_ruby {
                 self.text.push(c);
             }
             CharBody::DrcsReplaced {
@@ -1001,19 +1047,19 @@ impl Decoder {
                 code,
             }
         } else {
-            if !self.is_ruby() {
+            if !is_ruby {
                 self.text.push(GETA);
             }
             CharBody::Drcs { code }
         };
-        self.drcs_used.entry(code).or_insert(drcs);
+        self.drcs_used.entry(code).or_insert_with(|| drcs.clone());
         let ch = self.make_char(body);
         self.push_char(ch);
     }
 
-    fn push_text(&mut self, text: &str, pua: Option<char>) {
+    fn push_text(&mut self, text: char, pua: Option<char>) {
         if !self.is_ruby() {
-            self.text.push_str(text);
+            self.text.push(text);
         }
         let ch = self.make_char(CharBody::Text {
             text: text.to_string(),
@@ -1397,6 +1443,64 @@ mod tests {
     }
 
     #[test]
+    fn repeated_distinct_drcs_insertions_stay_bounded_and_clear_on_group_change() {
+        let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
+        assert!(matches!(
+            decoder.decode(&management_pes(10, Group::A), None),
+            Ok(None)
+        ));
+
+        let max_entries =
+            u16::try_from(MAX_DRCS_ENTRIES_PER_MAP).expect("DRCS map cap fits in u16");
+        for key in 0u16..(max_entries * 3) {
+            let drcs = Drcs {
+                width: 16,
+                height: 16,
+                depth: 2,
+                depth_bits: 1,
+                pixels: vec![0xaa; 32],
+                md5: format!("{key:032x}"),
+                alternative: None,
+            };
+            decoder.insert_drcs(0, key, drcs);
+            assert!(decoder.drcs_maps[0].len() <= MAX_DRCS_ENTRIES_PER_MAP);
+            assert!(decoder.drcs_total_bytes <= MAX_DRCS_TOTAL_BYTES);
+        }
+
+        let tracked: usize = decoder
+            .drcs_maps
+            .iter()
+            .flat_map(|map| map.values())
+            .map(drcs_entry_bytes)
+            .sum();
+        assert_eq!(decoder.drcs_total_bytes, tracked);
+
+        for slot in 0..16usize {
+            for key in 0u16..16 {
+                let drcs = Drcs {
+                    width: 255,
+                    height: 255,
+                    depth: 2,
+                    depth_bits: 1,
+                    pixels: vec![0x55; 16 * 1024],
+                    md5: format!("{slot:02x}{key:030x}"),
+                    alternative: None,
+                };
+                decoder.insert_drcs(slot, key, drcs);
+                assert!(decoder.drcs_total_bytes <= MAX_DRCS_TOTAL_BYTES);
+            }
+        }
+        assert!(decoder.drcs_total_bytes > 0);
+
+        assert!(matches!(
+            decoder.decode(&management_pes(10, Group::B), None),
+            Ok(None)
+        ));
+        assert!(decoder.drcs_maps.iter().all(HashMap::is_empty));
+        assert_eq!(decoder.drcs_total_bytes, 0);
+    }
+
+    #[test]
     fn every_defined_swf_has_an_explicit_direction() {
         let expected = [
             WritingMode::HorizontalTb,
@@ -1757,5 +1861,24 @@ mod tests {
                 assert!(region.x <= MAX_PLANE_DOTS, "region.x {} escaped", region.x);
             }
         }
+    }
+
+    #[test]
+    fn non_displaying_csi_pra_does_not_leak_builtin_sound_into_next_caption() {
+        let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
+        let sound_only = [c1::CSI, b'1', 0x20, csi::PRA];
+        assert!(
+            decoder
+                .decode(&statement_pes(&sound_only), Some(100))
+                .expect("decodes")
+                .is_none()
+        );
+
+        let text_body = [0x1b, 0x24, 0x42, 0x0f, 0x30, 0x21];
+        let caption = decoder
+            .decode(&statement_pes(&text_body), Some(200))
+            .expect("decodes")
+            .expect("caption");
+        assert_eq!(caption.builtin_sound, None);
     }
 }

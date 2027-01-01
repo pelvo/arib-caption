@@ -47,8 +47,13 @@ impl CaptionStream {
 /// all on a real broadcast.
 #[derive(Debug, Default)]
 pub struct ServiceScanner {
-    pmt_pids: Vec<(u16, u16)>,
+    tables: PsiTables,
     readers: Vec<(u16, SectionReader)>,
+}
+
+#[derive(Debug, Default)]
+struct PsiTables {
+    pmt_pids: Vec<(u16, u16)>,
     found: Vec<CaptionStream>,
 }
 
@@ -62,49 +67,45 @@ impl ServiceScanner {
     /// Feed a TS packet. Returns the caption streams known so far.
     pub fn push(&mut self, packet: &[u8]) -> &[CaptionStream] {
         let Some(packet) = payload_of(packet) else {
-            return &self.found;
+            return &self.tables.found;
         };
         let pid = packet.pid;
         let is_pat = pid == 0;
-        let is_known_pmt = self.pmt_pids.iter().any(|&(_, p)| p == pid);
+        let is_known_pmt = self.tables.pmt_pids.iter().any(|&(_, p)| p == pid);
         if !is_pat && !is_known_pmt {
-            return &self.found;
+            return &self.tables.found;
         }
 
-        let sections = {
-            let reader_index = if let Some(index) = self.readers.iter().position(|&(p, _)| p == pid)
-            {
-                index
-            } else {
-                let index = self.readers.len();
-                self.readers.push((pid, SectionReader::default()));
-                index
-            };
-            let reader = &mut self.readers[reader_index].1;
-            let mut sections = Vec::new();
-            reader.push(packet, &mut sections);
-            sections
+        let reader_index = if let Some(index) = self.readers.iter().position(|&(p, _)| p == pid) {
+            index
+        } else {
+            let index = self.readers.len();
+            self.readers.push((pid, SectionReader::default()));
+            index
         };
-        for section in sections {
+        let reader = &mut self.readers[reader_index].1;
+        let tables = &mut self.tables;
+        reader.push(packet, |section| {
             if is_pat {
-                self.parse_pat(&section);
+                tables.parse_pat(section);
             } else {
-                self.parse_pmt(&section);
+                tables.parse_pmt(section);
             }
-        }
-        &self.found
+        });
+        &self.tables.found
     }
 
     /// Returns every caption or superimpose stream discovered so far.
     #[must_use]
     pub fn streams(&self) -> &[CaptionStream] {
-        &self.found
+        &self.tables.found
     }
 
     /// The caption (not superimpose) PID, if one has been seen.
     #[must_use]
     pub fn caption_pid(&self) -> Option<u16> {
-        self.found
+        self.tables
+            .found
             .iter()
             .find(|s| !s.is_superimpose())
             .map(|s| s.pid)
@@ -113,12 +114,15 @@ impl ServiceScanner {
     /// The superimpose PID, if one has been seen.
     #[must_use]
     pub fn superimpose_pid(&self) -> Option<u16> {
-        self.found
+        self.tables
+            .found
             .iter()
             .find(|s| s.is_superimpose())
             .map(|s| s.pid)
     }
+}
 
+impl PsiTables {
     fn parse_pat(&mut self, section: &[u8]) {
         if section.is_empty() || section[0] != 0x00 {
             return;
@@ -190,7 +194,7 @@ struct SectionReader {
 }
 
 impl SectionReader {
-    fn push(&mut self, packet: PsiPayloadPacket<'_>, out: &mut Vec<Vec<u8>>) {
+    fn push(&mut self, packet: PsiPayloadPacket<'_>, on_section: impl FnMut(&[u8])) {
         if packet.transport_error_indicator || packet.scrambling_control != 0 {
             self.invalidate();
             return;
@@ -223,10 +227,10 @@ impl SectionReader {
             self.awaiting_pusi = false;
         }
 
-        self.push_payload(packet.payload, packet.pusi, out);
+        self.push_payload(packet.payload, packet.pusi, on_section);
     }
 
-    fn push_payload(&mut self, payload: &[u8], pusi: bool, out: &mut Vec<Vec<u8>>) {
+    fn push_payload(&mut self, payload: &[u8], pusi: bool, mut on_section: impl FnMut(&[u8])) {
         let mut rest = payload;
         if pusi {
             if rest.is_empty() {
@@ -237,7 +241,7 @@ impl SectionReader {
             let (tail, next) = rest.split_at(pointer);
             if self.started {
                 self.buf.extend_from_slice(tail);
-                self.drain(out);
+                self.drain(&mut on_section);
             }
             self.buf.clear();
             self.started = !next.is_empty() && next[0] != 0xff;
@@ -247,7 +251,7 @@ impl SectionReader {
         } else if self.started {
             self.buf.extend_from_slice(rest);
         }
-        self.drain(out);
+        self.drain(&mut on_section);
     }
 
     fn invalidate(&mut self) {
@@ -256,14 +260,14 @@ impl SectionReader {
         self.awaiting_pusi = true;
     }
 
-    fn drain(&mut self, out: &mut Vec<Vec<u8>>) {
+    fn drain(&mut self, on_section: &mut impl FnMut(&[u8])) {
         while self.started && self.buf.len() >= 3 {
             let length = (usize::from(self.buf[1] & 0x0f) << 8) | usize::from(self.buf[2]);
             let total = 3 + length;
             if self.buf.len() < total {
                 return;
             }
-            out.push(self.buf[..total].to_vec());
+            on_section(&self.buf[..total]);
             self.buf.drain(..total);
             if self.buf.first().is_none_or(|&b| b == 0xff) {
                 self.buf.clear();
@@ -331,12 +335,14 @@ fn component_tag(descriptors: &[u8]) -> Option<u8> {
 #[derive(Debug, Default)]
 pub struct PacketSplitter {
     buf: Vec<u8>,
+    pos: usize,
     synced: bool,
 }
 
 impl PacketSplitter {
     /// Maximum internal buffer size retained across calls to [`Self::feed`].
     pub const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+    const COMPACT_THRESHOLD: usize = 64 * 1024;
 
     /// Creates a new unsynchronized packet splitter.
     #[must_use]
@@ -352,17 +358,23 @@ impl PacketSplitter {
     pub fn feed(&mut self, bytes: &[u8]) {
         if bytes.len() >= Self::MAX_BUFFER_BYTES {
             self.buf.clear();
+            self.pos = 0;
             self.synced = false;
             self.buf
                 .extend_from_slice(&bytes[bytes.len() - Self::MAX_BUFFER_BYTES..]);
             return;
         }
-        let total = self.buf.len().saturating_add(bytes.len());
+        let unread = self.buf.len() - self.pos;
+        let total = unread.saturating_add(bytes.len());
         if total > Self::MAX_BUFFER_BYTES {
             let drop_bytes = total - Self::MAX_BUFFER_BYTES;
-            let drain_count = drop_bytes.min(self.buf.len());
-            self.buf.drain(..drain_count);
+            self.pos = self.pos.saturating_add(drop_bytes).min(self.buf.len());
             self.synced = false;
+            self.compact();
+        } else if self.pos > 0
+            && self.buf.len().saturating_add(bytes.len()) > Self::MAX_BUFFER_BYTES
+        {
+            self.compact();
         }
         self.buf.extend_from_slice(bytes);
     }
@@ -370,34 +382,58 @@ impl PacketSplitter {
     /// Extracts the next synchronized 188-byte packet, if one is buffered.
     pub fn next_packet(&mut self) -> Option<[u8; TS_PACKET_SIZE]> {
         if !self.synced {
-            let mut i = 0usize;
+            let mut i = self.pos;
             loop {
                 if i + TS_PACKET_SIZE + 1 > self.buf.len() {
-                    if i > 0 {
-                        self.buf.drain(..i);
-                    }
+                    self.pos = i;
+                    self.maybe_compact();
                     return None;
                 }
                 if self.buf[i] == SYNC_BYTE && self.buf[i + TS_PACKET_SIZE] == SYNC_BYTE {
-                    self.buf.drain(..i);
+                    self.pos = i;
                     self.synced = true;
                     break;
                 }
                 i += 1;
             }
         }
-        if self.buf.len() < TS_PACKET_SIZE {
+        if self.buf.len() - self.pos < TS_PACKET_SIZE {
+            self.maybe_compact();
             return None;
         }
-        if self.buf[0] != SYNC_BYTE {
+        if self.buf[self.pos] != SYNC_BYTE {
             self.synced = false;
-            self.buf.drain(..1);
+            self.pos += 1;
+            self.maybe_compact();
             return None;
         }
         let mut packet = [0u8; TS_PACKET_SIZE];
-        packet.copy_from_slice(&self.buf[..TS_PACKET_SIZE]);
-        self.buf.drain(..TS_PACKET_SIZE);
+        let end = self.pos + TS_PACKET_SIZE;
+        packet.copy_from_slice(&self.buf[self.pos..end]);
+        self.pos = end;
+        self.maybe_compact();
         Some(packet)
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..self.pos);
+        }
+        self.pos = 0;
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= Self::COMPACT_THRESHOLD {
+            self.compact();
+        }
     }
 }
 
