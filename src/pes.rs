@@ -31,6 +31,8 @@ pub enum ParseError {
 }
 
 impl std::fmt::Display for ParseError {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ParseError::Truncated => formatter.write_str("truncated"),
@@ -295,22 +297,27 @@ pub struct DataUnits<'a> {
 impl<'a> Iterator for DataUnits<'a> {
     type Item = Result<DataUnit<'a>, ParseError>;
 
+    #[inline]
+    #[optimize(speed)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.rest.is_empty() {
             return None;
         }
         if self.rest.len() < 5 {
+            std::hint::cold_path();
             self.rest = &[];
             return Some(Err(ParseError::Truncated));
         }
         let separator = self.rest[0];
         if separator != 0x1f {
+            std::hint::cold_path();
             self.rest = &[];
             return Some(Err(ParseError::BadUnitSeparator(separator)));
         }
         let kind = DataUnitKind::from_parameter(self.rest[1]);
         let size = be24(&self.rest[2..5]);
         if 5 + size > self.rest.len() {
+            std::hint::cold_path();
             self.rest = &[];
             return Some(Err(ParseError::Truncated));
         }
@@ -320,6 +327,7 @@ impl<'a> Iterator for DataUnits<'a> {
     }
 }
 
+#[inline]
 fn be24(b: &[u8]) -> usize {
     (usize::from(b[0]) << 16) | (usize::from(b[1]) << 8) | usize::from(b[2])
 }
@@ -331,22 +339,29 @@ fn be24(b: &[u8]) -> usize {
 /// Returns [`ParseError`] when the payload is truncated, carries an unexpected
 /// `data_identifier` or `private_stream_id`, declares an unsupported language
 /// count, or contains a non-BCD timecode nibble.
+#[optimize(speed)]
 pub fn parse(payload: &[u8]) -> Result<Parsed<'_>, ParseError> {
     if payload.len() < 3 {
+        std::hint::cold_path();
         return Err(ParseError::Truncated);
     }
 
     let kind = match payload[0] {
         0x80 => CaptionKind::Caption,
         0x81 => CaptionKind::Superimpose,
-        other => return Err(ParseError::BadDataIdentifier(other)),
+        other => {
+            std::hint::cold_path();
+            return Err(ParseError::BadDataIdentifier(other));
+        }
     };
     if payload[1] != 0xff {
+        std::hint::cold_path();
         return Err(ParseError::BadPrivateStreamId(payload[1]));
     }
 
     let begin = 3 + usize::from(payload[2] & 0x0f);
     if begin + 5 > payload.len() {
+        std::hint::cold_path();
         return Err(ParseError::Truncated);
     }
 
@@ -357,9 +372,10 @@ pub fn parse(payload: &[u8]) -> Result<Parsed<'_>, ParseError> {
         Group::A
     };
     let id = data_group_id & 0x1f;
-    let size = (usize::from(payload[begin + 3]) << 8) | usize::from(payload[begin + 4]);
+    let size = usize::from(u16::from_be_bytes([payload[begin + 3], payload[begin + 4]]));
     let body_start = begin + 5;
     if body_start + size > payload.len() {
+        std::hint::cold_path();
         return Err(ParseError::Truncated);
     }
     let header = DataGroupHeader {

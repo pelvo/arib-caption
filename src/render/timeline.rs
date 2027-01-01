@@ -65,6 +65,7 @@ struct Pending<T> {
 impl<T: Clone> Timeline<T> {
     /// Creates an empty timeline with no open span.
     #[must_use]
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
@@ -75,6 +76,7 @@ impl<T: Clone> Timeline<T> {
     ///
     /// Returns the span this caption *closed*, which is normally the one before
     /// it.
+    #[inline]
     pub fn push(&mut self, caption: &Caption, value: Option<T>) -> Option<Timed<T>> {
         let pts = caption.pts_ms?;
 
@@ -93,6 +95,7 @@ impl<T: Clone> Timeline<T> {
     }
 
     /// Close the open span, for when the stream ends.
+    #[inline]
     pub fn flush(&mut self) -> Option<Timed<T>> {
         let pending = self.pending.take()?;
         let end_ms = pending.end_ms.unwrap_or(pending.start_ms + MAX_OPEN_MS);
@@ -105,6 +108,7 @@ impl<T: Clone> Timeline<T> {
 
     /// The start time of the caption still waiting for its end, if any.
     #[must_use]
+    #[inline]
     pub fn open_since(&self) -> Option<i64> {
         self.pending.as_ref().map(|p| p.start_ms)
     }
@@ -116,6 +120,7 @@ impl<T: Clone> Timeline<T> {
     /// the closed span. The alternative — waiting for the real end — is a
     /// subtitle track that runs seconds behind the picture.
     #[must_use]
+    #[inline]
     pub fn pending(&self) -> Option<Timed<T>> {
         let pending = self.pending.as_ref()?;
         Some(Timed {
@@ -125,6 +130,7 @@ impl<T: Clone> Timeline<T> {
         })
     }
 
+    #[inline]
     fn close_at(&mut self, at_ms: i64) -> Option<Timed<T>> {
         let pending = self.pending.take()?;
         let end_ms = match pending.end_ms {
@@ -150,7 +156,8 @@ impl<T: Clone> Timeline<T> {
 ///
 /// `anchor_ms` is that value; [`rebase`] applies it.
 #[must_use]
-pub fn rebase(pts_ms: i64, anchor_ms: i64) -> i64 {
+#[inline]
+pub const fn rebase(pts_ms: i64, anchor_ms: i64) -> i64 {
     const WRAP_MS: i64 = (1 << 33) / 90;
     let t = pts_ms - anchor_ms;
     if t < -WRAP_MS / 2 { t + WRAP_MS } else { t }

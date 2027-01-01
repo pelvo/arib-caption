@@ -36,6 +36,7 @@ impl Rgba {
 
     /// `0xAARRGGBB`, the form the B24 CLUT tables are written in.
     #[must_use]
+    #[inline]
     pub const fn from_argb(argb: u32) -> Self {
         Self {
             r: ((argb >> 16) & 0xff) as u8,
@@ -47,6 +48,7 @@ impl Rgba {
 
     /// Returns `true` when the alpha channel is zero.
     #[must_use]
+    #[inline]
     pub const fn is_transparent(&self) -> bool {
         self.a == 0
     }
@@ -109,6 +111,7 @@ pub struct CharStyle {
 impl CharStyle {
     /// Returns `true` when no styling flags are set.
     #[must_use]
+    #[inline]
     pub fn is_default(&self) -> bool {
         *self == CharStyle::default()
     }
@@ -134,6 +137,7 @@ pub struct Enclosure {
 impl Enclosure {
     /// Returns `true` when no border sides are enabled.
     #[must_use]
+    #[inline]
     pub fn is_none(&self) -> bool {
         *self == Enclosure::default()
     }
@@ -175,29 +179,61 @@ impl Drcs {
     /// stencil. Deeper glyphs use the extra levels as coverage, which a
     /// renderer can draw as partial alpha.
     #[must_use]
+    #[inline]
+    #[optimize(speed)]
     pub fn level(&self, x: u32, y: u32) -> u8 {
         if x >= self.width || y >= self.height || self.depth_bits == 0 || self.depth_bits > 8 {
+            std::hint::cold_path();
             return 0;
         }
-        let Some(bit) = y
-            .checked_mul(self.width)
-            .and_then(|row| row.checked_add(x))
-            .and_then(|px| px.checked_mul(self.depth_bits))
-        else {
+        let Some(pixel_index) = y.checked_mul(self.width).and_then(|row| row.checked_add(x)) else {
+            std::hint::cold_path();
             return 0;
         };
-        let mut value = 0u8;
-        for i in 0..self.depth_bits {
-            let Some(at) = bit.checked_add(i) else {
-                return 0;
-            };
-            let Some(&byte) = self.pixels.get((at / 8) as usize) else {
-                return 0;
-            };
-            let set = (byte >> (7 - (at % 8))) & 1;
-            value = (value << 1) | set;
+        match self.depth_bits {
+            1 => {
+                let Some(&byte) = self.pixels.get((pixel_index >> 3) as usize) else {
+                    return 0;
+                };
+                (byte >> (7 - (pixel_index & 7))) & 1
+            }
+            2 => {
+                let Some(bit) = pixel_index.checked_mul(2) else {
+                    return 0;
+                };
+                let Some(&byte) = self.pixels.get((bit >> 3) as usize) else {
+                    return 0;
+                };
+                (byte >> (6 - (bit & 7))) & 0b11
+            }
+            4 => {
+                let Some(bit) = pixel_index.checked_mul(4) else {
+                    return 0;
+                };
+                let Some(&byte) = self.pixels.get((bit >> 3) as usize) else {
+                    return 0;
+                };
+                (byte >> (4 - (bit & 7))) & 0x0f
+            }
+            8 => self.pixels.get(pixel_index as usize).copied().unwrap_or(0),
+            depth_bits => {
+                let Some(bit) = pixel_index.checked_mul(depth_bits) else {
+                    return 0;
+                };
+                let mut value = 0u8;
+                for i in 0..depth_bits {
+                    let Some(at) = bit.checked_add(i) else {
+                        return 0;
+                    };
+                    let Some(&byte) = self.pixels.get((at >> 3) as usize) else {
+                        return 0;
+                    };
+                    let set = (byte >> (7 - (at & 7))) & 1;
+                    value = (value << 1) | set;
+                }
+                value
+            }
         }
-        value
     }
 }
 
@@ -264,6 +300,7 @@ pub struct CaptionChar {
 impl CaptionChar {
     /// Width of the cell including spacing and scaling — what advances the pen.
     #[must_use]
+    #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
@@ -276,6 +313,7 @@ impl CaptionChar {
 
     /// Height of the cell including spacing and scaling.
     #[must_use]
+    #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "ARIB cell metrics are bounded caption-plane dot counts scaled by small exact ratios"
@@ -288,6 +326,7 @@ impl CaptionChar {
 
     /// The text this cell contributes to a plain-text rendering, if any.
     #[must_use]
+    #[inline]
     pub fn text(&self) -> Option<&str> {
         match &self.body {
             CharBody::Text { text, .. } | CharBody::DrcsReplaced { text, .. } => Some(text),
@@ -372,6 +411,7 @@ impl Caption {
     /// or management data with no statement. Renderers still care: a clear is
     /// how an indefinite caption ends.
     #[must_use]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
@@ -431,5 +471,46 @@ mod tests {
             ..valid_eight_bit
         };
         assert_eq!(nine_bits.level(0, 0), 0);
+    }
+
+    #[test]
+    fn drcs_level_fast_paths_match_bit_extraction_for_all_valid_depths() {
+        let pixels = vec![
+            0b1011_0100,
+            0b1100_1010,
+            0b0110_1111,
+            0b1001_0011,
+            0b0101_1100,
+            0b1110_0001,
+            0b0011_0110,
+            0b1010_0101,
+        ];
+        for depth_bits in 1..=8u32 {
+            let drcs = Drcs {
+                width: 4,
+                height: 2,
+                depth: 1u32 << depth_bits,
+                depth_bits,
+                pixels: pixels.clone(),
+                md5: String::new(),
+                alternative: None,
+            };
+            for y in 0..drcs.height {
+                for x in 0..drcs.width {
+                    let bit = (y * drcs.width + x) * depth_bits;
+                    let mut expected = 0u8;
+                    for i in 0..depth_bits {
+                        let at = bit + i;
+                        let byte = pixels[(at / 8) as usize];
+                        expected = (expected << 1) | ((byte >> (7 - (at % 8))) & 1);
+                    }
+                    assert_eq!(
+                        drcs.level(x, y),
+                        expected,
+                        "depth_bits={depth_bits} ({x},{y})"
+                    );
+                }
+            }
+        }
     }
 }

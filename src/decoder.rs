@@ -39,6 +39,8 @@ pub enum DecodeError {
 }
 
 impl std::fmt::Display for DecodeError {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DecodeError::Pes(e) => write!(formatter, "{e}"),
@@ -164,11 +166,111 @@ impl CharScale {
 
 const MAX_DRCS_ENTRIES_PER_MAP: usize = 256;
 const MAX_DRCS_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const INLINE_DRCS_PIXEL_BYTES: usize = 384;
 
-fn drcs_entry_bytes(drcs: &Drcs) -> usize {
-    std::mem::size_of::<Drcs>()
-        .saturating_add(drcs.pixels.len())
-        .saturating_add(drcs.md5.len())
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline storage avoids heap allocations for standard ARIB DRCS bitmaps up to 36x36 2bpp"
+)]
+enum CachedPixels {
+    Inline {
+        data: [u8; INLINE_DRCS_PIXEL_BYTES],
+        len: u16,
+    },
+    Heap(Vec<u8>),
+}
+
+impl CachedPixels {
+    fn from_slice(pixels: &[u8]) -> Self {
+        if let Ok(len) = u16::try_from(pixels.len())
+            && pixels.len() <= INLINE_DRCS_PIXEL_BYTES
+        {
+            let mut data = [0u8; INLINE_DRCS_PIXEL_BYTES];
+            data[..pixels.len()].copy_from_slice(pixels);
+            Self::Inline { data, len }
+        } else {
+            Self::Heap(pixels.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { data, len } => &data[..usize::from(*len)],
+            Self::Heap(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedDrcs {
+    width: u32,
+    height: u32,
+    depth: u32,
+    depth_bits: u32,
+    pixels: CachedPixels,
+    md5_digest: [u8; 16],
+    alternative: Option<char>,
+}
+
+impl CachedDrcs {
+    fn new(width: u32, height: u32, depth: u32, depth_bits: u32, pixels: &[u8]) -> Self {
+        let md5_digest = md5::compute(pixels).0;
+        Self {
+            width,
+            height,
+            depth,
+            depth_bits,
+            pixels: CachedPixels::from_slice(pixels),
+            md5_digest,
+            alternative: None,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, width: u32, height: u32, depth: u32, depth_bits: u32, pixels: &[u8]) -> bool {
+        self.width == width
+            && self.height == height
+            && self.depth == depth
+            && self.depth_bits == depth_bits
+            && self.pixels.as_slice() == pixels
+    }
+
+    fn to_drcs(&self) -> Drcs {
+        Drcs {
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            depth_bits: self.depth_bits,
+            pixels: self.pixels.as_slice().to_vec(),
+            md5: format_md5_hex(self.md5_digest),
+            alternative: self.alternative,
+        }
+    }
+}
+
+#[inline]
+fn format_md5_hex(digest: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn drcs_entry_bytes(drcs: &CachedDrcs) -> usize {
+    std::mem::size_of::<CachedDrcs>().saturating_add(drcs.pixels.heap_bytes())
 }
 
 /// Decodes one caption service.
@@ -186,7 +288,7 @@ pub struct Decoder {
     gx: [Codeset; 4],
     gl: usize,
     gr: usize,
-    drcs_maps: [HashMap<u16, Drcs>; 16],
+    drcs_maps: [HashMap<u16, CachedDrcs>; 16],
     drcs_total_bytes: usize,
 
     swf: u8,
@@ -287,9 +389,10 @@ impl Decoder {
         self.drcs_total_bytes = 0;
     }
 
-    fn insert_drcs(&mut self, map_index: usize, key: u16, drcs: Drcs) {
+    fn insert_drcs(&mut self, map_index: usize, key: u16, drcs: CachedDrcs) {
         let new_bytes = drcs_entry_bytes(&drcs);
         if new_bytes > MAX_DRCS_TOTAL_BYTES {
+            std::hint::cold_path();
             return;
         }
         if let Some(previous) = self.drcs_maps[map_index].remove(&key) {
@@ -298,8 +401,10 @@ impl Decoder {
                 .saturating_sub(drcs_entry_bytes(&previous));
         }
         if self.drcs_total_bytes.saturating_add(new_bytes) > MAX_DRCS_TOTAL_BYTES {
+            std::hint::cold_path();
             self.clear_drcs_maps();
         } else if self.drcs_maps[map_index].len() >= MAX_DRCS_ENTRIES_PER_MAP {
+            std::hint::cold_path();
             let map = &mut self.drcs_maps[map_index];
             let removed_bytes: usize = map.values().map(drcs_entry_bytes).sum();
             map.clear();
@@ -320,6 +425,7 @@ impl Decoder {
     /// truncated, or [`DecodeError::Malformed`] when `data_identifier` does not
     /// match this decoder's [`CaptionKind`] or declares a reserved writing
     /// format.
+    #[optimize(speed)]
     pub fn decode(
         &mut self,
         payload: &[u8],
@@ -327,6 +433,7 @@ impl Decoder {
     ) -> Result<Option<Caption>, DecodeError> {
         let parsed = pes::parse(payload)?;
         if parsed.kind != self.kind {
+            std::hint::cold_path();
             return Err(DecodeError::Malformed(
                 "data_identifier is not the stream this decoder was made for",
             ));
@@ -507,7 +614,11 @@ impl Decoder {
         self.back_color = CLUT[0][8];
     }
 
+    #[optimize(speed)]
     fn parse_statement_body(&mut self, data: &[u8]) {
+        if self.text.capacity() == 0 && !data.is_empty() {
+            self.text.reserve(data.len().min(512));
+        }
         let mut offset = 0usize;
         while offset < data.len() {
             let rest = &data[offset..];
@@ -898,6 +1009,7 @@ impl Decoder {
         Some(len)
     }
 
+    #[optimize(speed)]
     fn handle_glgr(&mut self, data: &[u8], entry: Codeset) -> Option<usize> {
         let ch = data[0] & 0x7f;
         if !(0x21..0x7f).contains(&ch) {
@@ -953,6 +1065,7 @@ impl Decoder {
         Some(entry.bytes as usize)
     }
 
+    #[optimize(speed)]
     fn parse_drcs(&mut self, data: &[u8], byte_count: usize) {
         let Some(&number_of_code) = data.first() else {
             return;
@@ -963,7 +1076,7 @@ impl Decoder {
             if offset + 3 > data.len() {
                 return;
             }
-            let character_code = (u16::from(data[offset]) << 8) | u16::from(data[offset + 1]);
+            let character_code = u16::from_be_bytes([data[offset], data[offset + 1]]);
             let number_of_font = data[offset + 2];
             offset += 3;
 
@@ -989,42 +1102,44 @@ impl Decoder {
                         return;
                     }
 
-                    let pixels = data[offset..offset + bitmap_size].to_vec();
+                    let pixels = &data[offset..offset + bitmap_size];
                     offset += bitmap_size;
-                    let md5 = format!("{:x}", md5::compute(&pixels));
-                    let drcs = Drcs {
-                        width,
-                        height,
-                        depth,
-                        depth_bits,
-                        pixels,
-                        md5,
-                        alternative: None,
-                    };
 
-                    if byte_count == 1 {
+                    let target = if byte_count == 1 {
                         let final_byte = ((character_code & 0x0f00) >> 8) as u8 + 0x40;
                         let Some(set) = codesets::drcs_set_by_final(final_byte) else {
                             continue;
                         };
-                        if let GraphicSet::Drcs(index) = set.set {
-                            let key = (character_code & 0x00ff) & 0x7f;
-                            self.insert_drcs(index as usize, key, drcs);
-                        }
+                        let GraphicSet::Drcs(index) = set.set else {
+                            continue;
+                        };
+                        (index as usize, (character_code & 0x00ff) & 0x7f)
                     } else {
                         let key = if (0xec00..=0xf8ff).contains(&character_code) {
                             character_code
                         } else {
                             character_code & 0x7f7f
                         };
-                        self.insert_drcs(0, key, drcs);
+                        (0, key)
+                    };
+
+                    if self.drcs_maps[target.0]
+                        .get(&target.1)
+                        .is_some_and(|existing| {
+                            existing.matches(width, height, depth, depth_bits, pixels)
+                        })
+                    {
+                        continue;
                     }
+
+                    let drcs = CachedDrcs::new(width, height, depth, depth_bits, pixels);
+                    self.insert_drcs(target.0, target.1, drcs);
                 } else {
                     if offset + 4 > data.len() {
                         return;
                     }
                     let length =
-                        (usize::from(data[offset + 2]) << 8) | usize::from(data[offset + 3]);
+                        usize::from(u16::from_be_bytes([data[offset + 2], data[offset + 3]]));
                     offset += 4 + length;
                 }
             }
@@ -1052,7 +1167,7 @@ impl Decoder {
             }
             CharBody::Drcs { code }
         };
-        self.drcs_used.entry(code).or_insert_with(|| drcs.clone());
+        self.drcs_used.entry(code).or_insert_with(|| drcs.to_drcs());
         let ch = self.make_char(body);
         self.push_char(ch);
     }
@@ -1092,16 +1207,23 @@ impl Decoder {
         }
     }
 
+    #[optimize(speed)]
     fn push_char(&mut self, ch: CaptionChar) {
         if self.needs_new_region(&ch) {
+            let mut chars = Vec::with_capacity(8);
+            let x = ch.x;
+            let y = ch.y;
+            let width = ch.section_width();
+            let height = ch.section_height();
+            chars.push(ch);
             self.regions.push(CaptionRegion {
-                x: ch.x,
-                y: ch.y,
-                width: ch.section_width(),
-                height: ch.section_height(),
+                x,
+                y,
+                width,
+                height,
                 writing_mode: self.writing_mode(),
                 is_ruby: self.is_ruby(),
-                chars: vec![ch],
+                chars,
             });
         } else if let Some(region) = self.regions.last_mut() {
             let ch_right = ch.x + ch.section_width();
@@ -1453,15 +1575,7 @@ mod tests {
         let max_entries =
             u16::try_from(MAX_DRCS_ENTRIES_PER_MAP).expect("DRCS map cap fits in u16");
         for key in 0u16..(max_entries * 3) {
-            let drcs = Drcs {
-                width: 16,
-                height: 16,
-                depth: 2,
-                depth_bits: 1,
-                pixels: vec![0xaa; 32],
-                md5: format!("{key:032x}"),
-                alternative: None,
-            };
+            let drcs = CachedDrcs::new(16, 16, 2, 1, &[0xaa; 32]);
             decoder.insert_drcs(0, key, drcs);
             assert!(decoder.drcs_maps[0].len() <= MAX_DRCS_ENTRIES_PER_MAP);
             assert!(decoder.drcs_total_bytes <= MAX_DRCS_TOTAL_BYTES);
@@ -1475,17 +1589,10 @@ mod tests {
             .sum();
         assert_eq!(decoder.drcs_total_bytes, tracked);
 
+        let large_pixels = vec![0x55u8; 16 * 1024];
         for slot in 0..16usize {
             for key in 0u16..16 {
-                let drcs = Drcs {
-                    width: 255,
-                    height: 255,
-                    depth: 2,
-                    depth_bits: 1,
-                    pixels: vec![0x55; 16 * 1024],
-                    md5: format!("{slot:02x}{key:030x}"),
-                    alternative: None,
-                };
+                let drcs = CachedDrcs::new(255, 255, 2, 1, &large_pixels);
                 decoder.insert_drcs(slot, key, drcs);
                 assert!(decoder.drcs_total_bytes <= MAX_DRCS_TOTAL_BYTES);
             }
@@ -1880,5 +1987,56 @@ mod tests {
             .expect("decodes")
             .expect("caption");
         assert_eq!(caption.builtin_sound, None);
+    }
+
+    #[test]
+    fn drcs_cache_updates_when_same_key_redefines_pixels_and_matches_md5() {
+        fn drcs_statement_pes(pixels: [u8; 2]) -> Vec<u8> {
+            let mut drcs_unit = vec![0x01, 0x41, 0x21, 0x01, 0x00, 0x00, 4, 4];
+            drcs_unit.extend_from_slice(&pixels);
+            let body = [0x1b, 0x28, 0x20, 0x41, 0x0f, 0x21];
+            let drcs_len = u32::try_from(drcs_unit.len()).unwrap();
+            let body_len = u32::try_from(body.len()).unwrap();
+            let loop_len = 5 + drcs_len + 5 + body_len;
+
+            let mut group = vec![0x00];
+            group.extend_from_slice(&loop_len.to_be_bytes()[1..]);
+            group.extend_from_slice(&[0x1f, 0x30]);
+            group.extend_from_slice(&drcs_len.to_be_bytes()[1..]);
+            group.extend_from_slice(&drcs_unit);
+            group.extend_from_slice(&[0x1f, 0x20]);
+            group.extend_from_slice(&body_len.to_be_bytes()[1..]);
+            group.extend_from_slice(&body);
+
+            let mut payload = vec![0x80, 0xff, 0xf0, 0x04, 0x00, 0x00];
+            let group_len = u16::try_from(group.len()).unwrap();
+            payload.extend_from_slice(&group_len.to_be_bytes());
+            payload.extend_from_slice(&group);
+            payload
+        }
+
+        let mut decoder = Decoder::new(CaptionKind::Caption, Options::default());
+        let first_pixels = [0xf0, 0x0f];
+        let first = decoder
+            .decode(&drcs_statement_pes(first_pixels), Some(100))
+            .expect("decodes")
+            .expect("caption");
+        let code = (1u32 << 16) | 0x21;
+        assert_eq!(first.drcs[&code].pixels, first_pixels);
+        assert_eq!(
+            first.drcs[&code].md5,
+            format!("{:x}", md5::compute(first_pixels))
+        );
+
+        let second_pixels = [0xaa, 0x55];
+        let second = decoder
+            .decode(&drcs_statement_pes(second_pixels), Some(200))
+            .expect("decodes")
+            .expect("caption");
+        assert_eq!(second.drcs[&code].pixels, second_pixels);
+        assert_eq!(
+            second.drcs[&code].md5,
+            format!("{:x}", md5::compute(second_pixels))
+        );
     }
 }

@@ -6,8 +6,6 @@
 //! renderer. What is left here is what `WebVTT` keeps of a caption: the words,
 //! and whether it was at the top of the screen.
 
-use std::fmt::Write as _;
-
 use crate::model::Caption;
 use crate::render::timeline::{Timed, Timeline};
 
@@ -93,13 +91,20 @@ impl From<Timed<Body>> for Cue {
 
 /// The text a subtitle track should show: the caption's text with ruby already
 /// excluded by the decoder, trimmed of the trailing continuation arrow.
+#[optimize(speed)]
 fn visible_text(caption: &Caption) -> String {
     let text = caption.text.trim_end_matches('➡').trim();
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// True when every one of the caption's own regions sits in the top third of
@@ -109,6 +114,7 @@ fn visible_text(caption: &Caption) -> String {
 /// to 61% down the plane, because ARIB captions are positioned per line to dodge
 /// whatever graphics are on screen. `WebVTT` can only say "up" or "down", so the
 /// threshold has to be where a caption is unambiguously *not* subtitle-shaped.
+#[inline]
 fn is_top(caption: &Caption) -> bool {
     let mut any = false;
     let mut all_top = true;
@@ -152,18 +158,43 @@ pub fn timestamp(ms: i64) -> String {
     out
 }
 
-fn write_timestamp(out: &mut String, ms: i64) {
-    let ms = ms.max(0);
-    let _ = write!(
-        out,
-        "{:02}:{:02}:{:02}.{:03}",
-        ms / 3_600_000,
-        (ms / 60_000) % 60,
-        (ms / 1000) % 60,
-        ms % 1000
-    );
+const CUE_BLOCK_OVERHEAD: usize = 48;
+
+#[inline]
+fn push_two_digits(out: &mut String, value: u8) {
+    out.push(char::from(b'0' + (value / 10)));
+    out.push(char::from(b'0' + (value % 10)));
 }
 
+#[inline]
+fn push_three_digits(out: &mut String, value: u16) {
+    out.push(char::from(b'0' + u8::try_from(value / 100).unwrap_or(0)));
+    push_two_digits(out, u8::try_from(value % 100).unwrap_or(0));
+}
+
+#[inline]
+#[optimize(speed)]
+fn write_timestamp(out: &mut String, ms: i64) {
+    let ms = ms.max(0);
+    let hours = ms / 3_600_000;
+    if let Ok(small) = u8::try_from(hours)
+        && small < 100
+    {
+        push_two_digits(out, small);
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{hours:02}");
+    }
+    out.push(':');
+    push_two_digits(out, u8::try_from((ms / 60_000) % 60).unwrap_or(0));
+    out.push(':');
+    push_two_digits(out, u8::try_from((ms / 1_000) % 60).unwrap_or(0));
+    out.push('.');
+    push_three_digits(out, u16::try_from(ms % 1_000).unwrap_or(0));
+}
+
+#[inline]
+#[optimize(speed)]
 fn write_escaped(out: &mut String, text: &str) {
     let mut start = 0;
     for (index, ch) in text.char_indices() {
@@ -184,11 +215,12 @@ impl Cue {
     /// The cue as it appears in a `WebVTT` file.
     #[must_use]
     pub fn to_block(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.text.len() + CUE_BLOCK_OVERHEAD);
         self.write_block(&mut out);
         out
     }
 
+    #[optimize(speed)]
     fn write_block(&self, out: &mut String) {
         write_timestamp(out, self.start_ms);
         out.push_str(" --> ");
@@ -205,11 +237,20 @@ impl Cue {
     }
 }
 
+fn estimate_cues_capacity(header_len: usize, cues: &[Cue]) -> usize {
+    cues.iter().fold(header_len, |acc, cue| {
+        acc.saturating_add(cue.text.len() + CUE_BLOCK_OVERHEAD)
+    })
+}
+
 /// A whole `WebVTT` file: the header plus every cue. For a recording sidecar,
 /// where all the cues are known.
 #[must_use]
+#[optimize(speed)]
 pub fn to_file(cues: &[Cue]) -> String {
-    let mut out = String::from("WEBVTT\n\n");
+    const HEADER: &str = "WEBVTT\n\n";
+    let mut out = String::with_capacity(estimate_cues_capacity(HEADER.len(), cues));
+    out.push_str(HEADER);
     for cue in cues {
         cue.write_block(&mut out);
         out.push('\n');
@@ -227,8 +268,11 @@ pub fn to_file(cues: &[Cue]) -> String {
 /// the video segments keep their input timestamps (`ffmpeg -copyts`); without
 /// that the video restarts at zero and every cue lands hours late.
 #[must_use]
+#[optimize(speed)]
 pub fn to_segment(cues: &[Cue]) -> String {
-    let mut out = String::from("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n");
+    const HEADER: &str = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n";
+    let mut out = String::with_capacity(estimate_cues_capacity(HEADER.len(), cues));
+    out.push_str(HEADER);
     for cue in cues {
         cue.write_block(&mut out);
         out.push('\n');

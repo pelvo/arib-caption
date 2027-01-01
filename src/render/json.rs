@@ -46,8 +46,19 @@ use crate::model::{Caption, CaptionChar, CaptionRegion, CharBody, Drcs, Rgba, Wr
 /// A region without `writing_mode` is horizontal-tb. Vertical regions carry
 /// `"writing_mode":"vertical-rl"` explicitly.
 #[must_use]
+#[optimize(speed)]
 pub fn caption(caption: &Caption) -> String {
-    let mut out = String::with_capacity(1024);
+    let char_count: usize = caption.regions.iter().map(|r| r.chars.len()).sum();
+    let drcs_bytes: usize = caption
+        .drcs
+        .values()
+        .map(|g| 128 + g.pixels.len().saturating_mul(2))
+        .sum();
+    let estimated = 64usize
+        .saturating_add(caption.regions.len().saturating_mul(96))
+        .saturating_add(char_count.saturating_mul(160))
+        .saturating_add(drcs_bytes);
+    let mut out = String::with_capacity(estimated);
     out.push('{');
     let _ = write!(
         out,
@@ -234,20 +245,28 @@ fn write_num(out: &mut String, v: f32) {
     }
 }
 
+#[optimize(speed)]
 fn write_escaped(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let mut start = 0usize;
+    for (index, c) in text.char_indices() {
+        let escaped = match c {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            c if (c as u32) < 0x20 => None,
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        if let Some(replacement) = escaped {
+            out.push_str(replacement);
+        } else {
+            let _ = write!(out, "\\u{:04x}", c as u32);
         }
+        start = index + c.len_utf8();
     }
+    out.push_str(&text[start..]);
 }
 
 /// A JSON string body: what the grammar requires escaped, and nothing else.
