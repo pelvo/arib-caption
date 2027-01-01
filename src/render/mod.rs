@@ -22,3 +22,53 @@ pub mod ass;
 pub mod json;
 pub mod timeline;
 pub mod vtt;
+
+#[inline]
+pub(super) fn push_two_digits(out: &mut String, value: u8) {
+    out.push(char::from(b'0' + (value / 10)));
+    out.push(char::from(b'0' + (value % 10)));
+}
+
+#[inline]
+pub(super) fn push_three_digits(out: &mut String, value: u16) {
+    out.push(char::from(b'0' + ((value / 100) % 10) as u8));
+    push_two_digits(out, (value % 100) as u8);
+}
+
+pub(super) fn push_u32(out: &mut String, mut value: u32) {
+    if value < 10 {
+        out.push(char::from(b'0' + value.to_le_bytes()[0]));
+        return;
+    }
+    if value < 100 {
+        push_two_digits(out, value.to_le_bytes()[0]);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut idx = buf.len();
+    while value > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    for &byte in &buf[idx..] {
+        out.push(char::from(byte));
+    }
+}
+
+pub(super) fn push_u64(out: &mut String, mut value: u64) {
+    if let Ok(small) = u32::try_from(value) {
+        push_u32(out, small);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    while value > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    for &byte in &buf[idx..] {
+        out.push(char::from(byte));
+    }
+}

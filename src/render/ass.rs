@@ -42,6 +42,7 @@ use std::fmt::Write as _;
 
 use crate::model::{Caption, CaptionChar, CaptionRegion, CharBody, Drcs, Rgba};
 use crate::render::timeline::Timed;
+use crate::render::{push_two_digits, push_u32, push_u64};
 
 /// The font a script names when nothing else is asked for.
 ///
@@ -108,11 +109,75 @@ impl Default for Options {
     }
 }
 
+const INLINE_DONE_RECTS: usize = 128;
+const INLINE_OPEN_RUNS: usize = 32;
+const MAX_EXACT_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
+struct SmallBuf<T: Copy + Default, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    spill: Vec<T>,
+    spilled: bool,
+}
+
+impl<T: Copy + Default, const N: usize> Default for SmallBuf<T, N> {
+    fn default() -> Self {
+        Self {
+            inline: [T::default(); N],
+            len: 0,
+            spill: Vec::new(),
+            spilled: false,
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+        self.spilled = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn as_slice(&self) -> &[T] {
+        if self.spilled {
+            &self.spill
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.spilled {
+            &mut self.spill
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        if self.spilled {
+            self.spill.push(value);
+        } else if self.len < N {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.spill.clear();
+            self.spill.reserve(N + 1);
+            self.spill.extend_from_slice(&self.inline);
+            self.spill.push(value);
+            self.spilled = true;
+        }
+    }
+}
+
 #[derive(Default)]
 struct InkScratch {
-    done: Vec<(u32, u32, u32, u32)>,
-    open: Vec<(u32, u32, u32)>,
-    next_open: Vec<(u32, u32, u32)>,
+    done: SmallBuf<(u32, u32, u32, u32), INLINE_DONE_RECTS>,
+    runs: [SmallBuf<(u32, u32, u32), INLINE_OPEN_RUNS>; 2],
 }
 
 fn estimate_ass_capacity(captions: &[Timed<Caption>], options: &Options) -> usize {
@@ -378,7 +443,7 @@ fn write_glyph(
             continue;
         }
         let opacity = u32::from(ch.text_color.a) * level / (levels - 1);
-        let alpha_byte = 255 - u8::try_from(opacity.min(255)).unwrap_or(255);
+        let alpha_byte = 255 - u8::try_from(opacity).unwrap_or(255);
         out.push_str("Dialogue: 1,");
         write_timestamp(out, start_ms);
         out.push(',');
@@ -396,30 +461,33 @@ fn write_glyph(
         out.push_str("\\1a&H");
         push_hex_u8(out, alpha_byte);
         out.push_str("&}");
-        for (idx, &(rx, ry, rw, rh)) in scratch.done.iter().enumerate() {
+        for (idx, &(rx, ry, rw, rh)) in scratch.done.as_slice().iter().enumerate() {
             if idx > 0 {
                 out.push(' ');
             }
-            let (x2, y2) = (rx + rw, ry + rh);
-            out.push_str("m ");
-            push_u32(out, rx);
-            out.push(' ');
-            push_u32(out, ry);
-            out.push_str(" l ");
-            push_u32(out, x2);
-            out.push(' ');
-            push_u32(out, ry);
-            out.push_str(" l ");
-            push_u32(out, x2);
-            out.push(' ');
-            push_u32(out, y2);
-            out.push_str(" l ");
-            push_u32(out, rx);
-            out.push(' ');
-            push_u32(out, y2);
+            write_rect(out, rx, ry, rx + rw, ry + rh);
         }
         out.push_str("{\\p0}\n");
     }
+}
+
+fn write_rect(out: &mut String, rx: u32, ry: u32, x2: u32, y2: u32) {
+    out.push_str("m ");
+    push_u32(out, rx);
+    out.push(' ');
+    push_u32(out, ry);
+    out.push_str(" l ");
+    push_u32(out, x2);
+    out.push(' ');
+    push_u32(out, ry);
+    out.push_str(" l ");
+    push_u32(out, x2);
+    out.push(' ');
+    push_u32(out, y2);
+    out.push_str(" l ");
+    push_u32(out, rx);
+    out.push(' ');
+    push_u32(out, y2);
 }
 
 /// The pixels at one level, merged into as few rectangles as possible.
@@ -430,20 +498,18 @@ fn write_glyph(
 #[optimize(speed)]
 fn ink_into(glyph: &Drcs, level: u8, scratch: &mut InkScratch) {
     scratch.done.clear();
-    scratch.open.clear();
-    scratch.next_open.clear();
-    if scratch.open.capacity() == 0 {
-        let max_runs = (glyph.width as usize).div_ceil(2).min(64);
-        scratch.open.reserve(max_runs);
-        scratch.next_open.reserve(max_runs);
-    }
-    if scratch.done.capacity() == 0 {
-        let est_rects = (glyph.height as usize).saturating_mul(4).min(256);
-        scratch.done.reserve(est_rects);
-    }
+    scratch.runs[0].clear();
+    scratch.runs[1].clear();
+    let mut active = 0usize;
 
     for y in 0..glyph.height {
-        scratch.next_open.clear();
+        let (first, second) = scratch.runs.split_at_mut(1);
+        let (open, next_open) = if active == 0 {
+            (first[0].as_slice(), &mut second[0])
+        } else {
+            (second[0].as_slice(), &mut first[0])
+        };
+        next_open.clear();
         let mut open_index = 0usize;
         let mut x = 0;
         while x < glyph.width {
@@ -457,34 +523,37 @@ fn ink_into(glyph: &Drcs, level: u8, scratch: &mut InkScratch) {
             }
             let width = x - from;
 
-            while open_index < scratch.open.len() && scratch.open[open_index].0 < from {
-                let (ox, ow, top) = scratch.open[open_index];
+            while open_index < open.len() && open[open_index].0 < from {
+                let (ox, ow, top) = open[open_index];
                 scratch.done.push((ox, top, ow, y - top));
                 open_index += 1;
             }
-            if open_index < scratch.open.len() && scratch.open[open_index].0 == from {
-                let (ox, ow, top) = scratch.open[open_index];
+            if open_index < open.len() && open[open_index].0 == from {
+                let (ox, ow, top) = open[open_index];
                 open_index += 1;
                 if ow == width {
-                    scratch.next_open.push((from, width, top));
+                    next_open.push((from, width, top));
                 } else {
                     scratch.done.push((ox, top, ow, y - top));
-                    scratch.next_open.push((from, width, y));
+                    next_open.push((from, width, y));
                 }
             } else {
-                scratch.next_open.push((from, width, y));
+                next_open.push((from, width, y));
             }
         }
-        for &(ox, ow, top) in &scratch.open[open_index..] {
+        for &(ox, ow, top) in &open[open_index..] {
             scratch.done.push((ox, top, ow, y - top));
         }
-        std::mem::swap(&mut scratch.open, &mut scratch.next_open);
+        active ^= 1;
     }
-    for &(ox, ow, top) in &scratch.open {
+    for &(ox, ow, top) in scratch.runs[active].as_slice() {
         scratch.done.push((ox, top, ow, glyph.height - top));
     }
 
-    scratch.done.sort_unstable_by_key(|&(x, y, _, _)| (y, x));
+    scratch
+        .done
+        .as_mut_slice()
+        .sort_unstable_by_key(|&(x, y, _, _)| (y, x));
 }
 
 /// The override tags that turn the previous character's appearance into this
@@ -656,54 +725,6 @@ fn push_hex_u8(out: &mut String, byte: u8) {
     out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
-#[inline]
-fn push_two_digits(out: &mut String, value: u8) {
-    out.push(char::from(b'0' + (value / 10)));
-    out.push(char::from(b'0' + (value % 10)));
-}
-
-#[inline]
-#[optimize(speed)]
-fn push_u32(out: &mut String, mut value: u32) {
-    if value < 10 {
-        out.push(char::from(b'0' + u8::try_from(value).unwrap_or(0)));
-        return;
-    }
-    if value < 100 {
-        push_two_digits(out, u8::try_from(value).unwrap_or(0));
-        return;
-    }
-    let mut buf = [0u8; 10];
-    let mut idx = buf.len();
-    while value > 0 {
-        idx -= 1;
-        buf[idx] = b'0' + u8::try_from(value % 10).unwrap_or(0);
-        value /= 10;
-    }
-    for &byte in &buf[idx..] {
-        out.push(char::from(byte));
-    }
-}
-
-#[inline]
-#[optimize(speed)]
-fn push_u64(out: &mut String, mut value: u64) {
-    if let Ok(small) = u32::try_from(value) {
-        push_u32(out, small);
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    while value > 0 {
-        idx -= 1;
-        buf[idx] = b'0' + u8::try_from(value % 10).unwrap_or(0);
-        value /= 10;
-    }
-    for &byte in &buf[idx..] {
-        out.push(char::from(byte));
-    }
-}
-
 /// `&HBBGGRR&` — ASS orders the channels backwards from everything else.
 #[inline]
 fn write_colour(out: &mut String, c: Rgba) {
@@ -725,18 +746,16 @@ fn write_alpha(out: &mut String, c: Rgba) {
 /// `H:MM:SS.cc` — ASS keeps hundredths and no more.
 #[inline]
 fn write_timestamp(out: &mut String, ms: i64) {
-    let cs = (ms.max(0) + 5) / 10;
-    push_u64(out, (cs / 360_000).cast_unsigned());
+    let cs = ms.max(0).cast_unsigned().saturating_add(5) / 10;
+    push_u64(out, cs / 360_000);
     out.push(':');
-    push_two_digits(out, u8::try_from((cs / 6_000) % 60).unwrap_or(0));
+    push_two_digits(out, ((cs / 6_000) % 60) as u8);
     out.push(':');
-    push_two_digits(out, u8::try_from((cs / 100) % 60).unwrap_or(0));
+    push_two_digits(out, ((cs / 100) % 60) as u8);
     out.push('.');
-    push_two_digits(out, u8::try_from(cs % 100).unwrap_or(0));
+    push_two_digits(out, (cs % 100) as u8);
 }
 
-#[inline]
-#[optimize(speed)]
 fn write_num(out: &mut String, v: f64) {
     if !v.is_finite() {
         std::hint::cold_path();
@@ -749,7 +768,7 @@ fn write_num(out: &mut String, v: f64) {
         out.push('0');
         return;
     }
-    if scaled.abs() <= 9_007_199_254_740_991.0 {
+    if scaled.abs() <= MAX_EXACT_INTEGER_F64 {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "scaled is finite, rounded to an integer, and bounded by 2^53 - 1"
@@ -764,7 +783,7 @@ fn write_num(out: &mut String, v: f64) {
         }
         let abs = hundredths.unsigned_abs();
         push_u64(out, abs / 100);
-        let frac = u8::try_from(abs % 100).unwrap_or(0);
+        let frac = (abs % 100) as u8;
         if frac != 0 {
             out.push('.');
             let tens = frac / 10;
@@ -1124,8 +1143,46 @@ mod tests {
         let mut scratch = InkScratch::default();
         ink_into(&glyph, 1, &mut scratch);
         assert_eq!(
-            scratch.done,
-            vec![(0, 0, 2, 1), (4, 0, 2, 2), (0, 1, 3, 2), (5, 2, 1, 2)]
+            scratch.done.as_slice(),
+            &[(0, 0, 2, 1), (4, 0, 2, 2), (0, 1, 3, 2), (5, 2, 1, 2)]
         );
+        assert!(!scratch.done.spilled);
+        assert!(!scratch.runs[0].spilled);
+        assert!(!scratch.runs[1].spilled);
+    }
+
+    #[test]
+    fn ink_spills_cleanly_for_oversized_checkerboard_drcs_and_reuses_inline_storage() {
+        let width = 80u32;
+        let height = 6u32;
+        let mut pixels = Vec::with_capacity((width * height / 8) as usize);
+        for y in 0..height {
+            let row_byte = if y % 2 == 0 { 0xAA } else { 0x55 };
+            for _ in 0..(width / 8) {
+                pixels.push(row_byte);
+            }
+        }
+        let oversized = Drcs {
+            width,
+            height,
+            depth: 2,
+            depth_bits: 1,
+            pixels,
+            md5: "oversized".into(),
+            alternative: None,
+        };
+        let mut scratch = InkScratch::default();
+        ink_into(&oversized, 1, &mut scratch);
+
+        assert!(scratch.done.spilled);
+        assert!(scratch.runs[0].spilled || scratch.runs[1].spilled);
+        assert_eq!(scratch.done.as_slice().len(), 240);
+        assert_eq!(scratch.done.as_slice()[0], (0, 0, 1, 1));
+        assert_eq!(scratch.done.as_slice()[40], (1, 1, 1, 1));
+        assert_eq!(scratch.done.as_slice()[239], (79, 5, 1, 1));
+
+        ink_into(&stencil(), 1, &mut scratch);
+        assert!(!scratch.done.spilled);
+        assert_eq!(scratch.done.as_slice(), &[(0, 0, 4, 1), (1, 1, 2, 3)]);
     }
 }

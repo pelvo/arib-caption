@@ -76,36 +76,23 @@ impl PesAssembler {
             return None;
         }
 
-        if self.pending.is_empty() {
-            match self.inner.append_view(packet) {
-                Ok(completed) => {
-                    self.discontinuities = self.inner.continuity_drop_count();
-                    let mut iter = completed.into_iter().filter_map(into_public);
-                    let first = iter.next();
-                    self.pending.extend(iter);
-                    return first;
-                }
-                Err(error) => {
-                    std::hint::cold_path();
-                    self.last_error = Some(error);
-                    self.discontinuities = self.inner.continuity_drop_count();
-                    return None;
+        let mut immediate = None;
+        let pending = &mut self.pending;
+        let result = self.inner.append_view_with(packet, |completed| {
+            if let Some(pes) = into_public(completed) {
+                if pending.is_empty() && immediate.is_none() {
+                    immediate = Some(pes);
+                } else {
+                    pending.push_back(pes);
                 }
             }
-        }
-
-        match self.inner.append_view(packet) {
-            Ok(completed) => {
-                self.pending
-                    .extend(completed.into_iter().filter_map(into_public));
-            }
-            Err(error) => {
-                std::hint::cold_path();
-                self.last_error = Some(error);
-            }
-        }
+        });
         self.discontinuities = self.inner.continuity_drop_count();
-        self.pending.pop_front()
+        if let Err(error) = result {
+            std::hint::cold_path();
+            self.last_error = Some(error);
+        }
+        immediate.or_else(|| self.pending.pop_front())
     }
 
     /// Finish the PES currently under assembly, if any.

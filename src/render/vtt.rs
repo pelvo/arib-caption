@@ -8,6 +8,7 @@
 
 use crate::model::Caption;
 use crate::render::timeline::{Timed, Timeline};
+use crate::render::{push_three_digits, push_two_digits, push_u64};
 
 #[doc(inline)]
 pub use crate::render::timeline::{MAX_OPEN_MS, PROVISIONAL_MS};
@@ -161,36 +162,21 @@ pub fn timestamp(ms: i64) -> String {
 const CUE_BLOCK_OVERHEAD: usize = 48;
 
 #[inline]
-fn push_two_digits(out: &mut String, value: u8) {
-    out.push(char::from(b'0' + (value / 10)));
-    out.push(char::from(b'0' + (value % 10)));
-}
-
-#[inline]
-fn push_three_digits(out: &mut String, value: u16) {
-    out.push(char::from(b'0' + u8::try_from(value / 100).unwrap_or(0)));
-    push_two_digits(out, u8::try_from(value % 100).unwrap_or(0));
-}
-
-#[inline]
 #[optimize(speed)]
 fn write_timestamp(out: &mut String, ms: i64) {
-    let ms = ms.max(0);
+    let ms = ms.max(0).cast_unsigned();
     let hours = ms / 3_600_000;
-    if let Ok(small) = u8::try_from(hours)
-        && small < 100
-    {
-        push_two_digits(out, small);
+    if hours < 100 {
+        push_two_digits(out, hours.to_le_bytes()[0]);
     } else {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{hours:02}");
+        push_u64(out, hours);
     }
     out.push(':');
-    push_two_digits(out, u8::try_from((ms / 60_000) % 60).unwrap_or(0));
+    push_two_digits(out, ((ms / 60_000) % 60) as u8);
     out.push(':');
-    push_two_digits(out, u8::try_from((ms / 1_000) % 60).unwrap_or(0));
+    push_two_digits(out, ((ms / 1_000) % 60) as u8);
     out.push('.');
-    push_three_digits(out, u16::try_from(ms % 1_000).unwrap_or(0));
+    push_three_digits(out, (ms % 1_000) as u16);
 }
 
 #[inline]
